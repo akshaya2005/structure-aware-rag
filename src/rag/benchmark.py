@@ -219,6 +219,67 @@ class BM25Retriever:
         return results
 
 
+DEFAULT_CANDIDATE_K = 50
+DEFAULT_RRF_K = 60
+
+
+def reciprocal_rank_fusion(
+    *ranked_lists: list[Chunk], rrf_k: int = DEFAULT_RRF_K
+) -> list[Chunk]:
+    """Merge several ranked chunk lists into one, highest fused score first.
+
+    Standard RRF (Cormack et al., 2009): a chunk's score is the sum, over every
+    list it appears in, of 1 / (rrf_k + rank), rank counted from 1. A chunk that
+    places respectably in both lists outranks one that is first in only one,
+    without needing the lists' raw scores to be on comparable scales.
+    """
+    scores: dict[str, float] = defaultdict(float)
+    by_id: dict[str, Chunk] = {}
+    for ranked in ranked_lists:
+        for rank, chunk in enumerate(ranked, start=1):
+            scores[chunk.chunk_id] += 1.0 / (rrf_k + rank)
+            by_id[chunk.chunk_id] = chunk
+    ordered_ids = sorted(scores, key=lambda cid: scores[cid], reverse=True)
+    return [by_id[cid] for cid in ordered_ids]
+
+
+class HybridRetriever:
+    """Stage 1 of the proposed pipeline: union of BM25 and dense candidates.
+
+    Takes the top candidate_k chunks from each of a BM25Retriever and a
+    DenseRetriever (default 50, per the proposal) and fuses them with RRF into
+    one ranked list. RRF is a placeholder ranking for this candidate set until
+    the learned reranker (stage 2) replaces it; the adaptive cutoff (stage 3)
+    is also not applied here, so retrieve_batch still takes an explicit k.
+    """
+
+    name = "hybrid"
+
+    def __init__(
+        self,
+        bm25: BM25Retriever,
+        dense: DenseRetriever,
+        candidate_k: int = DEFAULT_CANDIDATE_K,
+        rrf_k: int = DEFAULT_RRF_K,
+    ) -> None:
+        if bm25.scope != dense.scope:
+            raise ValueError("bm25 and dense retrievers must share a scope")
+        self.scope = bm25.scope
+        self.chunks = bm25.chunks
+        self.bm25 = bm25
+        self.dense = dense
+        self.candidate_k = candidate_k
+        self.rrf_k = rrf_k
+
+    def retrieve_batch(self, questions: list[EvalQuestion], k: int) -> list[list[Chunk]]:
+        bm25_lists = self.bm25.retrieve_batch(questions, self.candidate_k)
+        dense_lists = self.dense.retrieve_batch(questions, self.candidate_k)
+        return [
+            reciprocal_rank_fusion(bm25_ranked, dense_ranked, rrf_k=self.rrf_k)[:k]
+            for bm25_ranked, dense_ranked in zip(bm25_lists, dense_lists)
+        ]
+
+
 class RandomRetriever:
     """Sanity floor: k random chunks from the question's paper."""
 

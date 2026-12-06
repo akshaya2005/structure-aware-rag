@@ -93,9 +93,14 @@ class BM25Index:
         return idf
 
     def score_all(self, query: str) -> dict[int, float]:
-        """Return {doc_idx: bm25_score} for every doc sharing >=1 query term."""
+        """Return {doc_idx: bm25_score} for every doc sharing >=1 query term.
+
+        A term's contribution is multiplied by its query term frequency (qtf), so a
+        repeated query word (e.g. "zebra zebra") counts twice, matching rank_bm25's
+        get_scores, which sums over the raw (non-deduplicated) query token list.
+        """
         scores: dict[int, float] = defaultdict(float)
-        for term in set(tokenize(query)):
+        for term, qtf in Counter(tokenize(query)).items():
             postings = self.postings.get(term)
             idf = self.idf.get(term)
             if not postings or not idf:
@@ -103,7 +108,7 @@ class BM25Index:
             for doc_idx, tf in postings:
                 dl = self.doc_lengths[doc_idx]
                 norm = 1 - self.b + self.b * (dl / self.avg_doc_length if self.avg_doc_length else 0)
-                scores[doc_idx] += idf * tf * (self.k1 + 1) / (tf + self.k1 * norm)
+                scores[doc_idx] += qtf * idf * tf * (self.k1 + 1) / (tf + self.k1 * norm)
         return scores
 
     def search(self, query: str, top_k: int) -> list[tuple[str, float]]:
