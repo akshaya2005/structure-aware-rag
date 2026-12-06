@@ -1,4 +1,7 @@
-"""Local study: scope=corpus QASPER retrieval, plus a finer adaptive-cutoff tau sweep.
+"""Scope=corpus QASPER retrieval, plus a finer adaptive-cutoff tau sweep.
+
+Runs anywhere this repo's venv is set up (local macOS or a PACE GPU node); the
+device is auto-detected (cuda / mps / cpu), never hardcoded.
 
 Reuses scripts/run_fusion.py's CLI via subprocess (same retrieval/reranking code as
 every other run in this project); this script only orchestrates two things that
@@ -21,6 +24,8 @@ pace_experiments.py's PACE run didn't cover:
 
 Run from the repo root with the project's venv:
     .venv/bin/python scripts/corpus_tau_study.py
+Set HF_HOME first if the default (home-directory) HF cache location is a problem
+(e.g. a small home quota on a shared cluster): HF_HOME=... .venv/bin/python ...
 Everything lands under results/fusion/corpus_study/ and artifacts/fusion/corpus_qasper.json.
 The first subprocess call embeds the full dev/train corpus (slow); embeddings are then
 content-addressed-cached, so every later call in the tau sweep reuses them and is fast.
@@ -42,7 +47,20 @@ FIXED_K = 5             # same evidence budget pace_experiments.py used
 # Finer than pace_experiments.py's TAUS in the 0.06-0.2 range, where the cutoff curve
 # is steep (tau=0.1 -> cutoff ~5+, tau=0.15 -> cutoff ~2.6 on the PACE run).
 TAUS = [0.01, 0.025, 0.05, 0.06, 0.07, 0.08, 0.09, 0.1, 0.11, 0.12, 0.13, 0.14, 0.15, 0.2, 0.3, 0.5]
-DEVICE = "mps"
+
+
+def detect_device():
+    """CUDA on PACE, MPS on Apple Silicon, CPU otherwise. Never hardcode one --
+    a PACE PyTorch build has no MPS backend at all and errors immediately on it."""
+    import torch
+    if torch.cuda.is_available():
+        return "cuda"
+    if torch.backends.mps.is_available():
+        return "mps"
+    return "cpu"
+
+
+DEVICE = detect_device()
 THREADS = 8
 SEED = 0
 
@@ -70,6 +88,7 @@ def run(label, args, output):
 
 
 def main():
+    print(f"Using device: {DEVICE}", flush=True)
     # 1. Train the reranker at corpus scope; also produces dev baseline numbers
     #    (bm25/dense/rrf/expanded_rrf/learned_fusion/adaptive_fusion) at default tau.
     dev_default_out = OUT / "dev_default.json"
