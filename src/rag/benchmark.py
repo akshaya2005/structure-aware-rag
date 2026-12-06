@@ -26,7 +26,7 @@ from __future__ import annotations
 import math
 import random
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Protocol
 
 import numpy as np
@@ -91,6 +91,7 @@ class Corpus:
     chunks: list[Chunk]
     questions: list[EvalQuestion]
     stats: Counter
+    titles: dict[str, str] = field(default_factory=dict)
 
 
 def build_corpus(data: dict, tokenizer: Tokenizer, config: ChunkerConfig | None = None) -> Corpus:
@@ -142,7 +143,8 @@ def build_corpus(data: dict, tokenizer: Tokenizer, config: ChunkerConfig | None 
 
     stats["questions_evaluated"] = len(questions)
     stats["chunks"] = len(chunks)
-    return Corpus(chunks=chunks, questions=questions, stats=stats)
+    titles = {paper_id: paper.get("title", "") for paper_id, paper in data.items()}
+    return Corpus(chunks=chunks, questions=questions, stats=stats, titles=titles)
 
 
 class Retriever(Protocol):
@@ -156,13 +158,21 @@ class DenseRetriever:
 
     name = "dense"
 
-    def __init__(self, embedder: Embedder, chunks: list[Chunk], scope: str = "paper") -> None:
+    def __init__(self, embedder: Embedder, chunks: list[Chunk], scope: str = "paper",
+                 titles: dict[str, str] | None = None, tokenizer: Tokenizer | None = None) -> None:
         if scope not in ("paper", "corpus"):
             raise ValueError("scope must be 'paper' or 'corpus'")
+        if titles is not None and tokenizer is None:
+            raise ValueError("tokenizer is required to budget contextual title prefixes")
         self.embedder = embedder
         self.chunks = chunks
         self.scope = scope
-        self.matrix = embedder.embed([c.text for c in chunks])
+        if titles is not None:
+            from rag.indexing import embedding_text
+            texts = [embedding_text(c, titles, tokenizer) for c in chunks]
+        else:
+            texts = [c.text for c in chunks]
+        self.matrix = embedder.embed(texts)
 
         by_paper: dict[str, list[int]] = defaultdict(list)
         for i, chunk in enumerate(chunks):

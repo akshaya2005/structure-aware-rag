@@ -64,13 +64,14 @@ DEVICE = detect_device()
 THREADS = 8
 SEED = 0
 
-OUT = ROOT / "results/fusion/corpus_study"
-MODEL = ROOT / "artifacts/fusion/corpus_qasper.json"
+OUT = ROOT / "results/fusion/corpus_study_contextual"
+MODEL = ROOT / "artifacts/fusion/corpus_qasper_contextual.json"
 OUT.mkdir(parents=True, exist_ok=True)
 MODEL.parent.mkdir(parents=True, exist_ok=True)
 
 COMMON = ["--dataset", "qasper", "--scope", "corpus", "--device", DEVICE,
-          "--threads", str(THREADS), "--seed", str(SEED), "--candidate-k", str(CANDIDATE_K)]
+          "--threads", str(THREADS), "--seed", str(SEED), "--candidate-k", str(CANDIDATE_K),
+          "--embedding-text", "contextual"]
 
 
 def run(label, args, output):

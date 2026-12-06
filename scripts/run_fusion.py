@@ -57,6 +57,8 @@ def main():
     p.add_argument("--train-limit", type=int, default=1000)
     p.add_argument("--eval-limit", type=int, default=1000)
     p.add_argument("--candidate-k", type=int, default=50)
+    p.add_argument("--embedding-text", choices=["plain", "contextual"], default="contextual",
+                    help="contextual prefixes each chunk with its paper title/section before embedding")
     p.add_argument("--ks", nargs="+", type=int, default=[1, 3, 5, 10, 20])
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--c", type=float, default=1.0)
@@ -105,7 +107,8 @@ def main():
         chunks = [c for c in corpus.chunks if a.scope == "corpus" or c.paper_id in papers]
         print(f"Preparing {split}: {len(questions)} questions, {len(chunks)} chunks", flush=True)
         sparse = BM25Retriever(chunks, scope=a.scope)
-        dense = DenseRetriever(embedder, chunks, scope=a.scope)
+        titles = corpus.titles if a.embedding_text == "contextual" else None
+        dense = DenseRetriever(embedder, chunks, scope=a.scope, titles=titles, tokenizer=tokenizer)
         hybrid = HybridRetriever(sparse, dense, candidate_k=a.candidate_k)
         generator = CandidateGenerator(hybrid)
         return corpus, questions, hybrid, generator
