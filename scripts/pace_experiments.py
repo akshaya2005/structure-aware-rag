@@ -2,7 +2,8 @@
 # Structure-aware RAG experiments on PACE
 # Run these # %% sections as separate Jupyter cells, in order, or run the entire
 # file with %run /path/to/pace_experiments.py after reviewing the settings.
-# Requires a PACE GPU notebook/allocation with Internet access and the Ollama module.
+# Uses your existing clone and installed requirements; no clone, pull, venv, or pip steps.
+# Requires Internet access for uncached data/models and the Ollama module for QA.
 # Course setup: https://kexinrong.github.io/fa26-cs6400/llm_serving/pace/
 # This file is an experiment driver; it does not run unit tests or push to GitHub.
 
@@ -22,8 +23,16 @@ import time
 import urllib.request
 import zipfile
 
-REPO_URL = "https://github.com/akshaya2005/structure-aware-rag.git"
-ROOT = Path.home() / "scratch" / "structure-aware-rag"
+# Find the existing repository from the notebook directory or this file's location.
+locations = [Path.cwd()]
+if "__file__" in globals():
+    locations.append(Path(__file__).resolve().parent)
+locations.append(Path.home() / "scratch" / "structure-aware-rag")
+ROOT = next((candidate for location in locations for candidate in (location, *location.parents)
+             if (candidate / "src/rag").is_dir() and (candidate / "scripts/run_fusion.py").is_file()), None)
+if ROOT is None:
+    raise FileNotFoundError("Run this file from your cloned structure-aware-rag directory.")
+PYTHON = sys.executable  # Uses the Python environment that is already installed.
 SEED = 0
 TRAIN_N = 1000
 RETRIEVAL_N = 1000
@@ -39,32 +48,17 @@ RUN_QA = True
 REUSE_COMPLETED = True       # Reuse only completed jobs with identical inputs/code.
 STOP_OWN_SERVER_AT_END = True
 
-# %% 2. Get current main and create an isolated Python environment
-# GPU availability is checked before installing anything or starting experiments.
-subprocess.run(["nvidia-smi"], check=True)
-ROOT.parent.mkdir(parents=True, exist_ok=True)
-if not (ROOT / ".git").exists():
-    subprocess.run(["git", "clone", REPO_URL, str(ROOT)], check=True)
-else:
-    subprocess.run(["git", "pull", "--ff-only", "origin", "main"], cwd=ROOT, check=True)
+# %% 2. Use the existing repository and Python environment
 os.chdir(ROOT)
-if subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=no"], text=True).strip():
-    raise RuntimeError("Tracked project files have local changes; resolve them before recording experimental results")
-VENV = ROOT / ".venv-pace"
-if not (VENV / "bin/python").exists():
-    subprocess.run([sys.executable, "-m", "venv", "--system-site-packages", str(VENV)], check=True)
-PYTHON = str(VENV / "bin/python")
-subprocess.run([PYTHON, "-m", "pip", "install", "-r", "requirements.txt"], check=True)
-os.environ["HF_HOME"] = str(ROOT / "artifacts/huggingface")
-# Allow first-time model/dataset downloads even if the notebook inherited offline flags.
-os.environ.pop("HF_HUB_OFFLINE", None)
-os.environ.pop("HF_DATASETS_OFFLINE", None)
+os.environ.setdefault("HF_HOME", str(ROOT / "artifacts/huggingface"))
 OUT = ROOT / "results/experiments/pace"
 MODELS = ROOT / "artifacts/fusion/pace"
 RAW = ROOT / "data/raw"
 for directory in (OUT / "logs", MODELS, RAW):
     directory.mkdir(parents=True, exist_ok=True)
 COMMIT = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+GPU_INFO = (subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total,driver_version", "--format=csv"],
+                          capture_output=True, text=True).stdout if shutil.which("nvidia-smi") else "No nvidia-smi available")
 # Some PACE kernels already supply a GPU-compatible torch build. If not, MiniLM
 # can run on CPU while Ollama still uses the allocated GPU for answer generation.
 probe = subprocess.run([PYTHON, "-c", "import torch; torch.zeros(1, device='cuda')"], capture_output=True, text=True)
@@ -139,8 +133,7 @@ def write_csv(path, rows):
 
 settings = {key: globals()[key] for key in ("SEED", "TRAIN_N", "RETRIEVAL_N", "QA_N", "FIXED_K",
     "TAUS", "LLM_MODEL", "CONTEXT_WINDOW", "MAX_OUTPUT_TOKENS", "RUN_INDEX_COMPARISON", "RUN_CORPUS_STUDY", "RUN_QA")}
-settings.update(git_commit=COMMIT, embedding_device=DEVICE,
-    gpu=subprocess.check_output(["nvidia-smi", "--query-gpu=name,memory.total,driver_version", "--format=csv"], text=True))
+settings.update(git_commit=COMMIT, embedding_device=DEVICE, python=PYTHON, gpu=GPU_INFO)
 (OUT / "settings.json").write_text(json.dumps(settings, indent=2))
 
 # %% 4. Download/export QASPER and real HotpotQA; keep tuning and evaluation separate
