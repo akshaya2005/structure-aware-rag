@@ -2,8 +2,8 @@
 
 This contribution adds standalone modules and scripts. Existing parsing, chunking,
 BM25, retrieval, benchmark, and serving implementations are unchanged. It uses
-those components through their existing interfaces. Structure-aware learned fusion
-is described below; adaptive cutoff and LLM serving remain outstanding.
+those components through their existing interfaces. Structure-aware learned fusion,
+adaptive evidence selection, and answer generation are described below.
 
 ## Setup
 
@@ -262,4 +262,96 @@ interval by paper: +0.0091 to +0.0524, 2,000 resamples, seed 0). MRR increased f
 0.4906 to 0.5117. See `results/fusion/comparison.csv`. Caption expansion added 29
 candidates but did not change top-20 metrics in this run; its benefit is not
 established. These are initial dev results, not held-out test or corpus-scope
-results. Adaptive cutoff, full second-benchmark runs, and generation remain pending.
+results. Adaptive cutoff was subsequently added in PR #3; answer generation is
+described below. Full second-benchmark and final evaluation runs remain pending.
+
+## Answer generation and provenance
+
+`src/rag/generation.py` connects retrieved chunks to an Ollama or vLLM chat server.
+`scripts/run_qa.py` runs the full retrieval/generation pipeline, saves answers and
+sources, and computes answer F1 separately from retrieval metrics. The existing
+embedding server is unchanged. No additional Python dependencies are required.
+
+With Ollama running and a model already installed:
+
+```bash
+HF_HOME=artifacts/huggingface .venv/bin/python scripts/run_qa.py --model qwen2.5-coder:7b --limit 5
+# Compare methods on identical questions and generation settings:
+HF_HOME=artifacts/huggingface .venv/bin/python scripts/run_qa.py --retrievers bm25 dense rrf learned adaptive --limit 5 --output results/qa/comparison.json
+# Ask about a known paper in local QASPER data:
+HF_HOME=artifacts/huggingface .venv/bin/python scripts/run_qa.py --json data/raw/qasper-dev-v0.3.json --question "Which datasets were used?" --paper-id PAPER_ID
+```
+
+The default model tag was chosen because it was already installed locally; it is
+not a claim that a coding model is best for scientific QA. Use the same model tag,
+server configuration, and context budget for comparisons. Ollama must already be
+running, and the requested model must be installed. The command does not install
+or download an LLM. Each system's answers are saved under
+`systems.<name>.predictions` in a single ignored JSON report. Questions are sampled
+with a fixed seed from all questions, including unanswerable QASPER questions;
+answer/evidence annotations are never included in the retrieval or prompt inputs.
+For ad-hoc questions, no benchmark answer score is produced.
+
+A vLLM server can be used via its chat-completions endpoint:
+
+```bash
+HF_HOME=artifacts/huggingface .venv/bin/python scripts/run_qa.py --provider vllm --base-url http://localhost:8000/v1 --model YOUR_SERVED_MODEL --limit 5
+```
+
+Start/configure vLLM separately on suitable hardware using a model with a chat
+template and sufficient context length. API credentials, if required, are read
+from the `LLM_API_KEY` environment variable, not saved in reports. The vLLM
+integration is checked with mocked HTTP responses; a live vLLM server is not
+installed in this workspace. API references:
+https://docs.ollama.com/api/chat and
+https://docs.vllm.ai/en/stable/features/structured_outputs/ .
+
+For HotpotQA, supply `--dataset hotpot --json PATH`. Learned/adaptive methods also
+need a `--ranker` trained on separate HotpotQA training contexts; the QASPER model
+is not a substitute for benchmark-specific training. Other retrieval methods can
+run without a trained ranker. All methods retain their original source chunk IDs.
+
+The prompt asks for JSON containing `answer`, `unanswerable`, and `citations`.
+Answered questions must cite at least one provided chunk. Unknown or omitted IDs,
+invalid JSON, missing citations, and truncated output are recorded as errors rather
+than converted into unanswerable answers. Cited source records are assembled by
+code from the actual provided chunks: paper ID, section, original unit IDs, and
+exact text. This validates citation provenance, not whether every answer claim is
+entailed; representative answers still require inspection. A valid abstention is
+`answer="unanswerable"`, `unanswerable=true`, `citations=[]`.
+
+The model receives a ranked prefix of whole chunks fitting a conservative UTF-8
+byte budget. The byte count reserves output tokens and 512 tokens for template
+overhead within `--context-window` (default 8192). For the supported byte-level
+Qwen/Llama tokenizers this is more conservative than exact token counting. Other
+tokenizers may require an exact tokenizer-specific budget. Long inputs are not
+silently truncated: provided and omitted chunk IDs are recorded. Adaptive retrieval
+uses `--cutoff-max-k` as its external cap; fixed methods use `--k`.
+
+Per-question timing separates retrieval (including fresh query encoding), generation,
+and end-to-end wall time. Corpus embeddings are cached; query embeddings are
+computed fresh. Model initialization and corpus setup are reported separately.
+Server-reported token usage and Ollama timing counters are retained when available.
+The first generation may include model loading, and no automatic warmup is applied;
+small smoke runs are not controlled performance benchmarks. Requests run sequentially.
+Failures remain in the answer-score denominator with empty predictions and error
+status. The CLI exits unsuccessfully if any request fails, while preserving completed
+answers. It checkpoints after every answer but does not auto-resume partial runs.
+
+The existing scorer also reads a generation report directly:
+
+```bash
+.venv/bin/python scripts/evaluate_answers.py --gold data/raw/qasper-dev-v0.3.json --predictions results/qa/comparison.json --system adaptive --output results/qa/answer_scores.json
+```
+
+When reading such a report, it uses the saved question subset automatically unless
+`--question-ids` explicitly overrides it. The prompt, model settings, and input data
+hash are saved for reproducibility. Large answer reports stay out of Git.
+
+Validation completed: 75 automated tests pass, including both HTTP protocols,
+invalid citation rejection, context budgeting, abstention, failure handling, and
+HotpotQA article provenance through the CLI. A live two-question QASPER smoke run
+completed without protocol errors; both answers were unanswerable (answer F1 0),
+so this is integration evidence, not a QA-quality result. A separate controlled
+live Qwen fixture returned `128` with its exact supporting chunk and correctly
+abstained on an unsupported question. The full QA experiments remain deferred.
