@@ -315,3 +315,101 @@ class LearnedFusionRetriever:
             order = np.argsort(-scores, kind="stable")[:k]
             results.append([candidates[i].chunk for i in order])
         return results
+
+
+DEFAULT_MIN_K = 1
+DEFAULT_MAX_K = 20
+DEFAULT_TAU = 0.5
+
+
+def adaptive_cutoff(scores, min_k=DEFAULT_MIN_K, max_k=DEFAULT_MAX_K, tau=DEFAULT_TAU) -> int:
+    """How many of a question's descending-score candidates to keep.
+
+    Keeps every candidate whose predicted relevance probability is >= tau: a
+    question with several confidently-relevant chunks (e.g. one needing
+    multiple paragraphs of evidence) pulls in more of them, while one with a
+    single sharp hit keeps just that. Always keeps at least min_k, even if
+    nothing clears tau, so the LLM is never handed an empty context; never
+    keeps more than max_k or the number of candidates available.
+    """
+    if not 0 <= min_k <= max_k:
+        raise ValueError("min_k must be between 0 and max_k")
+    if len(scores) == 0:
+        return 0
+    above_tau = int(np.sum(np.asarray(scores) >= tau))
+    return min(max(above_tau, min_k), max_k, len(scores))
+
+
+class AdaptiveFusionRetriever:
+    """Stage 3 of the proposed pipeline: how much reranked evidence to keep.
+
+    Wraps a CandidateGenerator and a fitted FusionReranker (stages 1-2) and
+    replaces their fixed top-k with a per-question cutoff from
+    adaptive_cutoff(), based on the reranker's own predicted relevance
+    probabilities. retrieve_batch keeps Retriever-protocol compatibility (it
+    never returns more than the caller's k); retrieve_with_cutoffs exposes the
+    unclipped adaptive counts, which is what an evaluation report should use
+    to judge the cutoff policy itself (e.g. mean evidence size, precision/
+    recall at the chosen cutoff).
+    """
+
+    name = "adaptive_fusion"
+
+    def __init__(
+        self, generator: CandidateGenerator, ranker: FusionReranker,
+        min_k: int = DEFAULT_MIN_K, max_k: int = DEFAULT_MAX_K, tau: float = DEFAULT_TAU,
+    ):
+        if not 0 <= min_k <= max_k:
+            raise ValueError("min_k must be between 0 and max_k")
+        self.generator, self.ranker = generator, ranker
+        self.chunks, self.scope = generator.chunks, generator.scope
+        self.min_k, self.max_k, self.tau = min_k, max_k, tau
+
+    def retrieve_with_cutoffs(self, questions) -> list[tuple[list[Chunk], int]]:
+        """Per question: (top max_k ranked chunks, chosen cutoff <= max_k)."""
+        results = []
+        for q, candidates in zip(questions, self.generator.batch(questions)):
+            scores = self.ranker.score(self.generator.structure, q.question, candidates)
+            order = np.argsort(-scores, kind="stable")[: self.max_k]
+            ranked = [candidates[i].chunk for i in order]
+            cutoff = adaptive_cutoff(scores[order], self.min_k, self.max_k, self.tau)
+            results.append((ranked, cutoff))
+        return results
+
+    def retrieve_batch(self, questions, k):
+        if k < 0:
+            raise ValueError("k must be nonnegative")
+        return [ranked[: min(cutoff, k)] for ranked, cutoff in self.retrieve_with_cutoffs(questions)]
+
+
+def evaluate_adaptive_cutoff(retriever: AdaptiveFusionRetriever, questions) -> tuple[dict, list[dict]]:
+    """Precision/recall/F1 at each question's own adaptive cutoff.
+
+    rag.benchmark.evaluate() scores every question at the same fixed k's,
+    which is the wrong lens for a cutoff policy: it never credits a question
+    for stopping early, and never charges one for stopping late. This instead
+    scores each question at exactly the cutoff the policy chose for it -- the
+    number of chunks that would actually reach answer generation. Rows follow
+    rag.benchmark.evaluate()'s shape (metrics nested under "scores") so
+    rag.benchmark.breakdown() can group these rows too.
+    """
+    rows = []
+    for q, (ranked, cutoff) in zip(questions, retriever.retrieve_with_cutoffs(questions)):
+        kept = ranked[:cutoff]
+        relevant = [is_relevant(c, q.gold_unit_ids) for c in kept]
+        covered = q.gold_unit_ids & {uid for c in kept for uid in c.unit_ids}
+        recall = len(covered) / len(q.gold_unit_ids) if q.gold_unit_ids else 0.0
+        precision = sum(relevant) / cutoff if cutoff else 0.0
+        f1 = 2 * precision * recall / (precision + recall) if (precision + recall) else 0.0
+        rows.append({
+            "question_id": q.question_id, "paper_id": q.paper_id,
+            "question_type": q.question_type, "evidence_type": q.evidence_type,
+            "retrieved_chunk_ids": [c.chunk_id for c in kept],
+            "scores": {
+                "cutoff": float(cutoff), "hit": float(any(relevant)),
+                "recall": recall, "precision": precision, "f1": f1,
+            },
+        })
+    metric_names = rows[0]["scores"].keys() if rows else []
+    summary = {m: float(np.mean([r["scores"][m] for r in rows])) for m in metric_names}
+    return summary, rows

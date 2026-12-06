@@ -9,7 +9,17 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from rag.benchmark import BM25Retriever, DenseRetriever, EvalQuestion, HybridRetriever
 from rag.chunking import Chunk
-from rag.fusion import Candidate, CandidateGenerator, FusionReranker, LearnedFusionRetriever, Structure, references
+from rag.fusion import (
+    AdaptiveFusionRetriever,
+    Candidate,
+    CandidateGenerator,
+    FusionReranker,
+    LearnedFusionRetriever,
+    Structure,
+    adaptive_cutoff,
+    evaluate_adaptive_cutoff,
+    references,
+)
 
 
 class Embedder:
@@ -107,3 +117,85 @@ def test_single_class_training_is_rejected():
     g = generator([chunk("a", "method")])
     with pytest.raises(ValueError, match="positive and negative"):
         FusionReranker().fit(g, [question()])
+
+
+class FixedRanker:
+    """Testing double: returns preset probabilities, bypassing the real model."""
+
+    def __init__(self, score_by_chunk_id):
+        self.score_by_chunk_id = score_by_chunk_id
+
+    def score(self, structure, question, candidates):
+        return np.array([self.score_by_chunk_id[c.chunk.chunk_id] for c in candidates])
+
+
+def test_adaptive_cutoff_keeps_everything_above_tau_bounded_by_min_and_max_k():
+    assert adaptive_cutoff([0.9, 0.8, 0.3, 0.1], tau=0.5) == 2
+    assert adaptive_cutoff([0.1, 0.2], tau=0.5, min_k=1) == 1  # nothing clears tau, keep min_k
+    assert adaptive_cutoff([0.9] * 30, tau=0.5, max_k=20) == 20  # capped at max_k
+    assert adaptive_cutoff([], tau=0.5, min_k=1) == 0  # nothing to keep
+    with pytest.raises(ValueError, match="min_k"):
+        adaptive_cutoff([0.5], min_k=5, max_k=1)
+
+
+def test_adaptive_fusion_retriever_varies_cutoff_by_confidence():
+    chunks = [chunk("a", "method method"), chunk("b", "data data"), chunk("c", "unrelated")]
+    g = generator(chunks, k=3)
+    ranker = FixedRanker({"a": 0.9, "b": 0.8, "c": 0.1})
+    retriever = AdaptiveFusionRetriever(g, ranker, min_k=1, max_k=20, tau=0.5)
+
+    [(ranked, cutoff)] = retriever.retrieve_with_cutoffs([question()])
+    assert cutoff == 2
+    assert {c.chunk_id for c in ranked[:cutoff]} == {"a", "b"}  # both clear tau
+
+    [capped] = retriever.retrieve_batch([question()], k=1)
+    assert [c.chunk_id for c in capped] == ["a"]  # external k still caps the result
+
+
+def test_adaptive_fusion_retriever_falls_back_to_min_k_when_nothing_is_confident():
+    chunks = [chunk("a", "method method"), chunk("b", "data data")]
+    g = generator(chunks, k=2)
+    ranker = FixedRanker({"a": 0.2, "b": 0.1})
+    retriever = AdaptiveFusionRetriever(g, ranker, min_k=1, max_k=20, tau=0.5)
+
+    [(ranked, cutoff)] = retriever.retrieve_with_cutoffs([question()])
+    assert cutoff == 1
+    assert ranked[0].chunk_id == "a"
+
+
+def test_adaptive_fusion_retriever_caps_at_max_k():
+    chunks = [chunk(f"c{i}", "method") for i in range(5)]
+    g = generator(chunks, k=5)
+    ranker = FixedRanker({f"c{i}": 0.9 for i in range(5)})
+    retriever = AdaptiveFusionRetriever(g, ranker, min_k=1, max_k=3, tau=0.5)
+
+    [(ranked, cutoff)] = retriever.retrieve_with_cutoffs([question()])
+    assert cutoff == 3
+    assert len(ranked) == 3
+
+
+def test_adaptive_fusion_retriever_rejects_bad_k_or_bounds():
+    g = generator([chunk("a", "method")])
+    with pytest.raises(ValueError, match="min_k"):
+        AdaptiveFusionRetriever(g, FixedRanker({"a": 0.9}), min_k=5, max_k=1)
+
+    retriever = AdaptiveFusionRetriever(g, FixedRanker({"a": 0.9}), min_k=1)
+    with pytest.raises(ValueError, match="k must be nonnegative"):
+        retriever.retrieve_batch([question()], k=-1)
+
+
+def test_evaluate_adaptive_cutoff_scores_each_question_at_its_own_cutoff():
+    chunks = [chunk("a", "method method"), chunk("b", "data data"), chunk("c", "unrelated")]
+    g = generator(chunks, k=3)
+    ranker = FixedRanker({"a": 0.9, "b": 0.8, "c": 0.1})
+    retriever = AdaptiveFusionRetriever(g, ranker, min_k=1, max_k=20, tau=0.5)
+    q = question(gold=frozenset({"a"}))
+
+    summary, rows = evaluate_adaptive_cutoff(retriever, [q])
+
+    assert rows[0]["scores"]["cutoff"] == 2  # a and b clear tau; c does not
+    assert rows[0]["scores"]["hit"] == 1.0
+    assert rows[0]["scores"]["recall"] == 1.0  # gold "a" is covered by the 2 kept chunks
+    assert rows[0]["scores"]["precision"] == 0.5  # 1 of the 2 kept chunks is actually relevant
+    assert rows[0]["retrieved_chunk_ids"] == ["a", "b"]
+    assert summary["cutoff"] == 2
