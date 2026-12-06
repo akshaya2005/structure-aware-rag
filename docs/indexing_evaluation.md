@@ -2,8 +2,8 @@
 
 This contribution adds standalone modules and scripts. Existing parsing, chunking,
 BM25, retrieval, benchmark, and serving implementations are unchanged. It uses
-those components through their existing interfaces. It does not implement learned
-fusion, adaptive cutoff, or LLM serving, which remain with their respective owners.
+those components through their existing interfaces. Structure-aware learned fusion
+is described below; adaptive cutoff and LLM serving remain outstanding.
 
 ## Setup
 
@@ -150,11 +150,12 @@ Followed reference semantics:
 .venv/bin/python scripts/audit_sparse_index.py
 ```
 
-The read-only audit compares numerical scores against `rank_bm25`. It exposes an
-existing difference for repeated query tokens and the existing sparse-only result
-policy (unmatched/zero-scored documents can be omitted). The owner should resolve
-or document these before claiming full reference equivalence. No BM25 code is
-changed by this contribution. Reports use the existing implementation as-is.
+The read-only audit compares numerical scores against `rank_bm25`. The repeated
+query term discrepancy was fixed in PR #2, and the numerical audit now passes.
+Search still omits unmatched or zero-scored documents, whereas the reference
+ranks all documents. This policy distinction remains; numerical agreement alone
+does not establish identical returned rankings. Earlier saved baseline tables
+predate that fix; regenerate results before final comparisons.
 
 ## Results table and uncertainty
 
@@ -196,3 +197,69 @@ contextual improvement in known-paper retrieval does not generalize to this
 corpus-scope run. Plain HNSW averaged 0.151 ms/query versus 0.448 ms/query for exact
 search, excluding encoding. These observations should be reported separately by
 scope rather than pooled into one headline result.
+
+## Structure-aware learned fusion
+
+`src/rag/fusion.py` extends the existing hybrid retriever with raw BM25/dense
+scores, structural features, one-hop caption expansion, and supervised relevance
+ranking. Existing baseline and chunking implementations are unchanged.
+
+```bash
+HF_HOME=artifacts/huggingface .venv/bin/python scripts/run_fusion.py --train-limit 1000 --eval-limit 1000
+# Freeze the saved model and evaluate a held-out split:
+HF_HOME=artifacts/huggingface .venv/bin/python scripts/run_fusion.py --load-model --eval-split test --output results/fusion/test.json
+# The same approach on HotpotQA's supplied article contexts:
+HF_HOME=artifacts/huggingface .venv/bin/python scripts/run_fusion.py --dataset hotpot --train-json data/raw/hotpot_train_v1.1.json --eval-json data/raw/hotpot_dev_distractor_v1.json --output results/fusion/hotpot.json
+```
+
+The default model is saved to `artifacts/fusion/model.json`. Use a separate
+`--model` path for each dataset/scope/configuration, particularly HotpotQA, so a
+later run does not replace a model intended for final QASPER evaluation. Model
+files and detailed result JSON remain local; compact CSV summaries are reviewable.
+Local QASPER JSON files can also be supplied with `--train-json` and `--eval-json`.
+`--scope corpus` keeps the full supplied split as the search space. In paper scope,
+only papers with sampled questions need embeddings; each question still searches
+all chunks of its own paper. Train and evaluation papers and question IDs must
+be disjoint. The CLI rejects overlap for both fresh and loaded models.
+
+The candidate pool uses the existing top-50 BM25/dense union and RRF ordering.
+Every candidate receives its raw BM25 score and cosine similarity, even if it
+appeared in only one list. Explicit references such as `Table 1`, `Tables 1 and 2`,
+`Fig. 3`, and `Table A.1` add matching captions from the retrieved chunk's own
+paper. Split caption segments share the label through their original unit ID.
+Expansion is one hop, deduplicated, and does not change chunk boundaries.
+Unnumbered references and figure images/table cell extraction are not supported.
+
+Features include section category, chunk order within paper/section, caption
+status and type, table/figure mentions, token length, reciprocal ranks, retrieval
+scores, and interactions between question wording and section type. Position is
+an order-based proxy; captions occur after paragraphs in the existing parser.
+Section classification and reference recognition are explicit regex heuristics.
+They do not infer the content of a table from its image.
+
+The ranker is a scikit-learn logistic relevance classifier over standardized
+features. Each question contributes total training weight 1. Gold evidence supplies
+binary training labels only; retrieval never consults gold annotations or answer
+types. The model is saved as JSON containing feature names, normalization values,
+weights, training IDs, and counts. Training requires both relevant and irrelevant
+candidates. This is pointwise learned fusion, without a cross-encoder or adaptive
+cutoff. Tune `--c` on development data, then keep the model frozen for test data.
+
+The comparison reports BM25, dense, RRF, expanded RRF, learned fusion with expansion,
+and the same learned model with expansion disabled at inference. Expanded RRF
+appends new captions after the original union because they have no original RRF
+rank; learning can promote them. The no-expansion variant is an inference ablation,
+not a separately trained model. Candidate-pool gold recall is also reported to
+separate missed evidence at candidate generation from ranking mistakes. All systems
+share the same questions, chunks, scope, and k values. Evaluation wall time includes
+metric calculation and embedding cache access and is not a retrieval latency claim.
+
+Initial validation: 55 automated tests passed. The real paper-scope QASPER run
+trained on 1,000 training questions (41,010 candidate pairs from 601 papers) and
+evaluated on 923 dev questions with no paper/question overlap. RRF Recall@5 was
+0.5577; learned fusion achieved 0.5890, a +0.0313 difference (95% paired bootstrap
+interval by paper: +0.0091 to +0.0524, 2,000 resamples, seed 0). MRR increased from
+0.4906 to 0.5117. See `results/fusion/comparison.csv`. Caption expansion added 29
+candidates but did not change top-20 metrics in this run; its benefit is not
+established. These are initial dev results, not held-out test or corpus-scope
+results. Adaptive cutoff, full second-benchmark runs, and generation remain pending.
