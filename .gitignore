@@ -6,3 +6,4 @@ results/**/*_artifacts/
 data/raw/
 # Detailed per-question experiment logs; keep CSV/Markdown summaries reviewable.
 results/**/*.json
+.DS_Store
