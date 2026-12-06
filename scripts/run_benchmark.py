@@ -20,9 +20,11 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
 from rag.benchmark import (  # noqa: E402
+    DEFAULT_CANDIDATE_K,
     DEFAULT_KS,
     BM25Retriever,
     DenseRetriever,
+    HybridRetriever,
     RandomRetriever,
     build_corpus,
     evaluate,
@@ -39,7 +41,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--split", default="dev", choices=("train", "dev", "test"))
     parser.add_argument("--source", default="hf", choices=("hf", "json"))
-    parser.add_argument("--retriever", default="dense", choices=("dense", "bm25", "random"))
+    parser.add_argument("--retriever", default="dense", choices=("dense", "bm25", "hybrid", "random"))
     parser.add_argument("--scope", default="paper", choices=("paper", "corpus"))
     parser.add_argument("--model", default=DEFAULT_MODEL_NAME)
     parser.add_argument("--device", default=None, help="cpu | cuda | mps (default: auto)")
@@ -47,6 +49,10 @@ def main() -> None:
     parser.add_argument("--overlap", type=int, default=25)
     parser.add_argument("--ks", type=int, nargs="+", default=list(DEFAULT_KS))
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument(
+        "--candidate-k", type=int, default=DEFAULT_CANDIDATE_K,
+        help="per-retriever candidate pool size the hybrid retriever fuses",
+    )
     args = parser.parse_args()
 
     chunk_config = ChunkerConfig(chunk_size=args.chunk_size, overlap=args.overlap)
@@ -62,6 +68,11 @@ def main() -> None:
         retriever = DenseRetriever(embedder, corpus.chunks, scope=args.scope)
     elif args.retriever == "bm25":
         retriever = BM25Retriever(corpus.chunks, scope=args.scope)
+    elif args.retriever == "hybrid":
+        embedder = SentenceTransformerEmbedder(EmbedderConfig(model_name=args.model, device=args.device))
+        bm25 = BM25Retriever(corpus.chunks, scope=args.scope)
+        dense = DenseRetriever(embedder, corpus.chunks, scope=args.scope)
+        retriever = HybridRetriever(bm25, dense, candidate_k=args.candidate_k)
     else:
         retriever = RandomRetriever(corpus.chunks, seed=args.seed)
 
@@ -72,7 +83,7 @@ def main() -> None:
     for name, value in summary.items():
         print(f"{name:<14}{value:>8.4f}")
 
-    scope = args.scope if args.retriever in ("dense", "bm25") else "paper"
+    scope = args.scope if args.retriever in ("dense", "bm25", "hybrid") else "paper"
     run_name = f"{args.split}_{args.retriever}_{scope}_c{args.chunk_size}_o{args.overlap}"
     RESULTS_DIR.mkdir(exist_ok=True)
     summary_path = RESULTS_DIR / f"{run_name}.json"

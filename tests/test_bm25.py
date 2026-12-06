@@ -52,6 +52,19 @@ def test_empty_query_returns_no_hits():
     assert index.search("", top_k=5) == []
 
 
+def test_repeated_query_term_scores_proportionally_to_its_query_frequency():
+    # Regression for scripts/audit_sparse_index.py: "zebra zebra" must score double
+    # "zebra" alone, matching rank_bm25.get_scores (which sums every query token,
+    # not just the set of distinct terms).
+    index = BM25Index.build(
+        doc_ids=["d0", "d1"],
+        texts=["zebra migration patterns", "penguin videos"],
+    )
+    once = index.score_all("zebra")
+    twice = index.score_all("zebra zebra")
+    assert twice[0] == once[0] * 2
+
+
 def test_common_term_gets_epsilon_floored_nonnegative_idf():
     # "the" appears in every doc, so its raw idf (log((n-df+0.5)/(df+0.5))) is
     # negative; rank_bm25 floors it at epsilon * average_idf instead of letting it

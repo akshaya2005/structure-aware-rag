@@ -4,6 +4,7 @@ import zlib
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
@@ -12,12 +13,14 @@ from rag.benchmark import (  # noqa: E402
     BM25Retriever,
     DenseRetriever,
     EvalQuestion,
+    HybridRetriever,
     RandomRetriever,
     breakdown,
     build_corpus,
     classify_evidence_type,
     classify_question_type,
     evaluate,
+    reciprocal_rank_fusion,
     score_question,
 )
 from rag.chunking import Chunk, ChunkerConfig, RegexTokenizer  # noqa: E402
@@ -208,6 +211,72 @@ def test_classify_evidence_type_flags_table_text_and_mixed():
     assert classify_evidence_type(["plain paragraph text"]) == "text"
     assert classify_evidence_type(["FLOAT SELECTED: Table 1: Stats."]) == "table"
     assert classify_evidence_type(["plain paragraph text", "FLOAT SELECTED: Table 1: Stats."]) == "mixed"
+
+
+class FakeRetriever:
+    """Returns a fixed ranked list, truncated to k, regardless of the question."""
+
+    def __init__(self, scope, ranked_chunks):
+        self.scope = scope
+        self.chunks = ranked_chunks
+        self.ranked_chunks = ranked_chunks
+
+    def retrieve_batch(self, questions, k):
+        return [self.ranked_chunks[:k] for _ in questions]
+
+
+def test_reciprocal_rank_fusion_combines_two_ranked_lists():
+    c0, c1, c2 = make_chunk("c0", []), make_chunk("c1", []), make_chunk("c2", [])
+    # c1 is 2nd in the first list and 1st in the second, so its fused score beats
+    # c0 (1st in only one list) and c2 (2nd in only one list).
+    fused = reciprocal_rank_fusion([c0, c1], [c1, c2])
+    assert [c.chunk_id for c in fused] == ["c1", "c0", "c2"]
+
+
+def test_reciprocal_rank_fusion_with_one_list_preserves_its_order():
+    c0, c1 = make_chunk("c0", []), make_chunk("c1", [])
+    fused = reciprocal_rank_fusion([c0, c1])
+    assert [c.chunk_id for c in fused] == ["c0", "c1"]
+
+
+def test_hybrid_retriever_rejects_mismatched_scopes():
+    corpus = build_corpus(DATA, TOK, CONFIG)
+    bm25 = BM25Retriever(corpus.chunks, scope="paper")
+    dense = DenseRetriever(KeywordEmbedder(), corpus.chunks, scope="corpus")
+    with pytest.raises(ValueError):
+        HybridRetriever(bm25, dense)
+
+
+def test_hybrid_retriever_limits_candidates_before_fusion():
+    chunks = [make_chunk(f"c{i}", []) for i in range(5)]
+    # bm25 ranks c0..c4; dense ranks the reverse. With candidate_k=2, each
+    # retriever contributes only its own top 2, so c2 never enters the fusion
+    # even though it would with a larger candidate_k.
+    bm25 = FakeRetriever("paper", chunks)
+    dense = FakeRetriever("paper", list(reversed(chunks)))
+    hybrid = HybridRetriever(bm25, dense, candidate_k=2)
+    questions = [EvalQuestion("p", "q", "irrelevant", frozenset(), "unknown", "text")]
+
+    [fused] = hybrid.retrieve_batch(questions, k=10)
+
+    assert {c.chunk_id for c in fused} == {"c0", "c1", "c3", "c4"}
+
+
+def test_hybrid_retriever_merges_bm25_and_dense_results():
+    corpus = build_corpus(DATA, TOK, CONFIG)
+    bm25 = BM25Retriever(corpus.chunks, scope="paper")
+    dense = DenseRetriever(KeywordEmbedder(), corpus.chunks, scope="paper")
+    hybrid = HybridRetriever(bm25, dense, candidate_k=50)
+    summary, rows = evaluate(hybrid, corpus.questions, ks=(1, 3))
+
+    zebra = next(r for r in rows if r["question_id"] == "q_zebra")
+    assert zebra["scores"]["hit@1"] == 1.0
+    assert all(cid.startswith("p1::") for r in rows for cid in r["retrieved_chunk_ids"])
+    assert set(summary) == {
+        "mrr",
+        "hit@1", "recall@1", "precision@1", "ndcg@1",
+        "hit@3", "recall@3", "precision@3", "ndcg@3",
+    }
 
 
 def test_breakdown_groups_rows_and_averages_scores():

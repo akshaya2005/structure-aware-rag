@@ -21,9 +21,11 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
 from rag.benchmark import (  # noqa: E402
+    DEFAULT_CANDIDATE_K,
     DEFAULT_KS,
     BM25Retriever,
     DenseRetriever,
+    HybridRetriever,
     RandomRetriever,
     breakdown,
     build_corpus,
@@ -68,6 +70,10 @@ def main() -> None:
     parser.add_argument("--ks", type=int, nargs="+", default=list(DEFAULT_KS))
     parser.add_argument("--limit", type=int, default=None, help="evaluate only the first N questions")
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument(
+        "--candidate-k", type=int, default=DEFAULT_CANDIDATE_K,
+        help="per-retriever candidate pool size the hybrid retriever fuses",
+    )
     args = parser.parse_args()
 
     chunk_config = ChunkerConfig(chunk_size=args.chunk_size, overlap=args.overlap)
@@ -81,10 +87,13 @@ def main() -> None:
     ks = tuple(sorted(args.ks))
 
     embedder = SentenceTransformerEmbedder(EmbedderConfig(model_name=args.model, device=args.device))
+    bm25 = BM25Retriever(corpus.chunks, scope=args.scope)
+    dense = DenseRetriever(embedder, corpus.chunks, scope=args.scope)
     retrievers = {
         "random": RandomRetriever(corpus.chunks, seed=args.seed),
-        "bm25": BM25Retriever(corpus.chunks, scope=args.scope),
-        "dense": DenseRetriever(embedder, corpus.chunks, scope=args.scope),
+        "bm25": bm25,
+        "dense": dense,
+        "hybrid": HybridRetriever(bm25, dense, candidate_k=args.candidate_k),
     }
 
     run_name = f"{args.split}_baselines_{args.scope}_c{args.chunk_size}_o{args.overlap}"
