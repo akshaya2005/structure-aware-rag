@@ -15,7 +15,13 @@ sys.path.insert(0, str(ROOT / "src"))
 from rag.benchmark import BM25Retriever, DenseRetriever, HybridRetriever, build_corpus, evaluate, breakdown
 from rag.chunking import HFTokenizer, ChunkerConfig
 from rag.embedding import SentenceTransformerEmbedder, EmbedderConfig, cached_embeddings
-from rag.fusion import CandidateGenerator, FusionReranker, LearnedFusionRetriever
+from rag.fusion import (
+    AdaptiveFusionRetriever,
+    CandidateGenerator,
+    FusionReranker,
+    LearnedFusionRetriever,
+    evaluate_adaptive_cutoff,
+)
 from rag.hotpot import build_hotpot_corpus
 from rag.parsing import load_qasper, load_qasper_hf
 
@@ -54,6 +60,9 @@ def main():
     p.add_argument("--ks", nargs="+", type=int, default=[1, 3, 5, 10, 20])
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--c", type=float, default=1.0)
+    p.add_argument("--cutoff-min-k", type=int, default=1, help="adaptive cutoff: fewest chunks to keep")
+    p.add_argument("--cutoff-max-k", type=int, default=20, help="adaptive cutoff: most chunks to keep")
+    p.add_argument("--cutoff-tau", type=float, default=0.5, help="adaptive cutoff: relevance-probability threshold")
     p.add_argument("--device", default="cpu")
     p.add_argument("--threads", type=int, default=1)
     p.add_argument("--batch-size", type=int, default=64)
@@ -66,6 +75,8 @@ def main():
     a = p.parse_args()
     if min(a.train_limit, a.eval_limit, a.candidate_k, a.threads, a.batch_size, *a.ks) <= 0 or a.c <= 0:
         p.error("limits, cutoffs, C, and thread count must be positive")
+    if a.cutoff_min_k <= 0 or a.cutoff_max_k < a.cutoff_min_k or not 0 <= a.cutoff_tau <= 1:
+        p.error("cutoff-min-k and cutoff-max-k must be positive with min-k <= max-k, and tau in [0, 1]")
     if a.dataset == "hotpot" and (a.scope != "paper" or a.eval_json is None or
                                   (not a.load_model and a.train_json is None)):
         p.error("HotpotQA requires local train/eval JSON and paper scope (supplied contexts)")
@@ -129,10 +140,14 @@ def main():
         "mean_gold_unit_recall": float(np.mean([len(q.gold_unit_ids & {
             uid for c in candidates for uid in c.chunk.unit_ids}) / len(q.gold_unit_ids)
             for q, candidates in zip(eval_questions, candidate_lists)]))}
+    adaptive = AdaptiveFusionRetriever(
+        generator, ranker, min_k=a.cutoff_min_k, max_k=a.cutoff_max_k, tau=a.cutoff_tau
+    )
     systems = {"bm25": hybrid.bm25, "dense": hybrid.dense, "rrf": hybrid,
                "expanded_rrf": ExpandedRRF(generator),
                "learned_no_expansion": LearnedFusionRetriever(CandidateGenerator(hybrid, expand=False), ranker),
-               "learned_fusion": LearnedFusionRetriever(generator, ranker)}
+               "learned_fusion": LearnedFusionRetriever(generator, ranker),
+               "adaptive_fusion": adaptive}
     table = []
     for name, retriever in systems.items():
         start = time.perf_counter()
@@ -143,6 +158,15 @@ def main():
             "by_evidence_type": breakdown(rows, "evidence_type"), "questions": rows}
         table.append({"system": name, **summary})
         print(name, summary, flush=True)
+    cutoff_summary, cutoff_rows = evaluate_adaptive_cutoff(adaptive, eval_questions)
+    report["adaptive_cutoff"] = {
+        "config": {"min_k": a.cutoff_min_k, "max_k": a.cutoff_max_k, "tau": a.cutoff_tau},
+        "summary": cutoff_summary,
+        "by_question_type": breakdown(cutoff_rows, "question_type"),
+        "by_evidence_type": breakdown(cutoff_rows, "evidence_type"),
+        "questions": cutoff_rows,
+    }
+    print("adaptive_cutoff (scored at each question's own cutoff, not a fixed k):", cutoff_summary, flush=True)
     a.output.parent.mkdir(parents=True, exist_ok=True)
     a.output.write_text(json.dumps(report, indent=2))
     with a.output.with_suffix(".csv").open("w", newline="") as f:
