@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 from rag.benchmark import BM25Retriever, DenseRetriever, HybridRetriever, build_corpus, evaluate, breakdown
 from rag.chunking import HFTokenizer, ChunkerConfig
-from rag.embedding import SentenceTransformerEmbedder, EmbedderConfig, cached_embeddings
+from rag.embedding import DEFAULT_MODEL_NAME, SentenceTransformerEmbedder, EmbedderConfig, cached_embeddings
 from rag.fusion import (
     AdaptiveFusionRetriever,
     CandidateGenerator,
@@ -63,6 +63,8 @@ def main():
     p.add_argument("--cutoff-min-k", type=int, default=1, help="adaptive cutoff: fewest chunks to keep")
     p.add_argument("--cutoff-max-k", type=int, default=20, help="adaptive cutoff: most chunks to keep")
     p.add_argument("--cutoff-tau", type=float, default=0.5, help="adaptive cutoff: relevance-probability threshold")
+    p.add_argument("--embedding-model", default=DEFAULT_MODEL_NAME,
+                    help="sentence-transformers model id for both chunking's tokenizer and dense embedding")
     p.add_argument("--device", default="cpu")
     p.add_argument("--threads", type=int, default=1)
     p.add_argument("--batch-size", type=int, default=64)
@@ -85,8 +87,9 @@ def main():
     import sklearn
     torch.set_num_threads(a.threads)
     config = ChunkerConfig(a.chunk_size, a.overlap)
-    tokenizer = HFTokenizer()
-    base_embedder = SentenceTransformerEmbedder(EmbedderConfig(device=a.device, batch_size=a.batch_size))
+    tokenizer = HFTokenizer(a.embedding_model)
+    base_embedder = SentenceTransformerEmbedder(
+        EmbedderConfig(model_name=a.embedding_model, device=a.device, batch_size=a.batch_size))
     embedder = CachedEmbedder(base_embedder, a.cache)
     data_hashes = {}
 
