@@ -65,6 +65,8 @@ def main():
     p.add_argument("--cutoff-tau", type=float, default=0.5, help="adaptive cutoff: relevance-probability threshold")
     p.add_argument("--embedding-model", default=DEFAULT_MODEL_NAME,
                     help="sentence-transformers model id for both chunking's tokenizer and dense embedding")
+    p.add_argument("--no-normalize", action="store_true",
+                    help="skip L2-normalizing embeddings; use for dot-product-tuned models (e.g. multi-qa-*-dot-v1)")
     p.add_argument("--device", default="cpu")
     p.add_argument("--threads", type=int, default=1)
     p.add_argument("--batch-size", type=int, default=64)
@@ -88,8 +90,8 @@ def main():
     torch.set_num_threads(a.threads)
     config = ChunkerConfig(a.chunk_size, a.overlap)
     tokenizer = HFTokenizer(a.embedding_model)
-    base_embedder = SentenceTransformerEmbedder(
-        EmbedderConfig(model_name=a.embedding_model, device=a.device, batch_size=a.batch_size))
+    base_embedder = SentenceTransformerEmbedder(EmbedderConfig(
+        model_name=a.embedding_model, device=a.device, batch_size=a.batch_size, normalize=not a.no_normalize))
     embedder = CachedEmbedder(base_embedder, a.cache)
     data_hashes = {}
 

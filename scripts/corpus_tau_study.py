@@ -26,7 +26,7 @@ Run from the repo root with the project's venv:
     .venv/bin/python scripts/corpus_tau_study.py
 Set HF_HOME first if the default (home-directory) HF cache location is a problem
 (e.g. a small home quota on a shared cluster): HF_HOME=... .venv/bin/python ...
-Everything lands under results/fusion/corpus_study_mpnet/ and artifacts/fusion/corpus_qasper_mpnet.json.
+Everything lands under results/fusion/corpus_study_qa_dot/ and artifacts/fusion/corpus_qasper_qa_dot.json.
 The first subprocess call embeds the full dev/train corpus (slow); embeddings are then
 content-addressed-cached, so every later call in the tau sweep reuses them and is fast.
 """
@@ -43,13 +43,13 @@ TRAIN_N = 1000
 EVAL_N = 1000           # dev: used for training setup and the tau sweep
 HELDOUT_N = 1000        # test: final held-out numbers
 CANDIDATE_K = 50
-# all-MiniLM-L6-v2 (the project default) is small/general-purpose; all-mpnet-base-v2
-# is a stronger, still-general sentence-transformers model (768-dim vs 384, no
-# query/passage prefix needed, so no risk of the kind of formatting mismatch that
-# made contextual title-prefixing backfire). This is the lever being tested here --
-# dense underperforming bm25 at scope=corpus suggested the embedder itself, not
-# candidate generation's logic, was the weak link.
-EMBEDDING_MODEL = "sentence-transformers/all-mpnet-base-v2"
+# all-MiniLM-L6-v2 (project default) and all-mpnet-base-v2 (tried and rejected --
+# dev mrr dropped .117->.092) are both general sentence-SIMILARITY models, not
+# tuned for asymmetric question->passage retrieval. multi-qa-mpnet-base-dot-v1 is
+# actually fine-tuned on 215M (question, answer) pairs for this exact task shape.
+# It's a dot-product model (NOT meant to be L2-normalized), hence --no-normalize.
+EMBEDDING_MODEL = "sentence-transformers/multi-qa-mpnet-base-dot-v1"
+NORMALIZE = False
 FIXED_K = 5             # same evidence budget pace_experiments.py used
 # Finer than pace_experiments.py's TAUS in the 0.06-0.2 range, where the cutoff curve
 # is steep (tau=0.1 -> cutoff ~5+, tau=0.15 -> cutoff ~2.6 on the PACE run).
@@ -71,14 +71,14 @@ DEVICE = detect_device()
 THREADS = 8
 SEED = 0
 
-OUT = ROOT / "results/fusion/corpus_study_mpnet"
-MODEL = ROOT / "artifacts/fusion/corpus_qasper_mpnet.json"
+OUT = ROOT / "results/fusion/corpus_study_qa_dot"
+MODEL = ROOT / "artifacts/fusion/corpus_qasper_qa_dot.json"
 OUT.mkdir(parents=True, exist_ok=True)
 MODEL.parent.mkdir(parents=True, exist_ok=True)
 
 COMMON = ["--dataset", "qasper", "--scope", "corpus", "--device", DEVICE,
           "--threads", str(THREADS), "--seed", str(SEED), "--candidate-k", str(CANDIDATE_K),
-          "--embedding-model", EMBEDDING_MODEL]
+          "--embedding-model", EMBEDDING_MODEL, *(["--no-normalize"] if not NORMALIZE else [])]
 
 
 def run(label, args, output):
