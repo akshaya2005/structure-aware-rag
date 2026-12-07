@@ -79,7 +79,8 @@ def test_expansion_adds_missing_caption_with_real_scores_and_preserves_scope():
     g = generator(chunks)
     candidates = g.batch([question()])[0]
     added = next(c for c in candidates if c.chunk.chunk_id == "b")
-    assert added.expanded and added.bm25_rank == added.dense_rank == 0
+    # candidate_k=1 here, so a rank absent from both top-1 lists imputes candidate_k+1=2.
+    assert added.expanded and added.bm25_rank == added.dense_rank == 2
     assert added.dense_score > 0
     assert all(c.chunk.paper_id == "p" for c in candidates)
 

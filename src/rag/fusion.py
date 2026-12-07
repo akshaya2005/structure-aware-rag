@@ -64,7 +64,10 @@ class Candidate:
     chunk: Chunk
     bm25_score: float
     dense_score: float
-    bm25_rank: int = 0  # 0 means absent from that retriever's candidate list
+    # 0 is the dataclass default for an unspecified rank; CandidateGenerator never
+    # produces 0 for a real candidate -- it imputes candidate_k + 1 for a retriever
+    # that didn't rank the chunk at all, so rank-based features stay continuous.
+    bm25_rank: int = 0
     dense_rank: int = 0
     expanded: bool = False
     rrf_k: int = 60
@@ -195,11 +198,21 @@ class CandidateGenerator:
             # Preserve the existing hybrid's RRF order for deterministic score ties.
             ids.sort(key=lambda cid: sum(1 / (self.hybrid.rrf_k + ranks[cid])
                       for ranks in (sparse_ranks, dense_ranks) if cid in ranks), reverse=True)
+            # A candidate absent from a retriever's top-candidate_k list gets an
+            # imputed "just missed the cutoff" rank (candidate_k + 1) rather than 0.
+            # bm25_rr/dense_rr/rrf have a tiny natural scale among ranked candidates
+            # (rank 1 vs rank 50 barely differ in reciprocal-rank terms), so a hard 0
+            # standardizes to an extreme outlier -- several standard deviations below
+            # the ranked population -- that a regularized linear model can't easily
+            # unlearn from the "expanded" flag alone. A continuous fallback keeps the
+            # feature meaningful without inventing a fake high rank.
+            unranked = self.hybrid.candidate_k + 1
             def candidate(c, expanded=False):
                 sparse_i = self.sparse_row.get(key, {}).get(c.chunk_id)
                 return Candidate(c, float(sparse_scores.get(sparse_i, 0.0)),
                     float(dense.matrix[self.row[c.chunk_id]] @ vector),
-                    sparse_ranks.get(c.chunk_id, 0), dense_ranks.get(c.chunk_id, 0), expanded, self.hybrid.rrf_k)
+                    sparse_ranks.get(c.chunk_id, unranked), dense_ranks.get(c.chunk_id, unranked),
+                    expanded, self.hybrid.rrf_k)
             candidates = [candidate(self.structure.by_id[cid]) for cid in ids]
             if self.expand_references:
                 candidates.extend(candidate(c, True) for c in self.structure.expand(candidates))
