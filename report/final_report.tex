@@ -1,0 +1,767 @@
+% VLDB template version of 2020-08-03 enhances the ACM template, version 1.7.0:
+% https://www.acm.org/publications/proceedings-template
+% The ACM Latex guide provides further information about the ACM template
+
+\documentclass[sigconf, nonacm]{acmart}
+
+%% The following content must be adapted for the final version
+% paper-specific
+\newcommand\vldbdoi{XX.XX/XXX.XX}
+\newcommand\vldbpages{XXX-XXX}
+% issue-specific
+\newcommand\vldbvolume{14}
+\newcommand\vldbissue{1}
+\newcommand\vldbyear{2020}
+% should be fine as it is
+\newcommand\vldbauthors{\authors}
+\newcommand\vldbtitle{\shorttitle}
+\newcommand{\minihead}[1]{{\vspace{.45em}\noindent\textbf{#1.} }}
+% leave empty if no availability url should be set
+\newcommand\vldbavailabilityurl{URL_TO_YOUR_ARTIFACTS}
+% whether page numbers should be shown or not, use 'plain' for review versions, 'empty' for camera ready
+\newcommand\vldbpagestyle{plain}
+
+%% ---- Added for this report ----
+\usepackage{tikz}
+\usepackage{xurl} % lets \path{...} break at any character
+\usetikzlibrary{positioning,arrows.meta,fit}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+
+\newcommand{\todo}[1]{\textcolor{red}{[TODO: #1]}}
+\newcommand{\tbd}{\textcolor{red}{\textbf{?.???}}}
+
+\newcommand{\cc}[1]{\textcolor{blue}{#1}}
+\newenvironment{ccblock}{\color{blue}}{}
+
+\begin{document}
+\title{Structure-Aware Hybrid Retrieval for Question Answering over Research Papers}
+\subtitle{CS6400-A Final Report (Group 24)}
+
+\author{Aditya Bharadwaj}
+\affiliation{}
+\email{abharadwaj74@gatech.edu}
+
+\author{Akshaj Evuru}
+\affiliation{}
+\email{aevuru3@gatech.edu}
+
+\author{Akshaya Arun}
+\affiliation{}
+\email{aminnasandran6@gatech.edu}
+
+\author{Soham Pati}
+\affiliation{}
+\email{spati33@gatech.edu}
+
+\begin{abstract}
+We built a retrieval-augmented question answering (RAG) system for scientific
+papers that exploits document structure: sections, paragraph order, and
+table/figure captions. Papers are parsed into structure-tagged units and split
+into section-aware chunks. A from-scratch BM25 index and a dense MiniLM index
+each nominate 50 candidates. One-hop caption expansion adds referenced
+tables/figures, a lightweight learned reranker over 68 relevance and structural
+features re-scores the pool, and an adaptive cutoff decides how much evidence to
+pass to an LLM that must cite chunk IDs or abstain. On the QASPER dev split,
+learned fusion improves evidence Recall@5 from 0.487 (BM25) and 0.497 (dense) to
+0.589, +0.031 over reciprocal rank fusion (95\% CI +0.009 to +0.052). On held-out
+QASPER test (1,000 questions), Recall@5 is 0.581 vs.\ 0.514 for the best baseline
+(dense) and 0.534 for RRF. On HotpotQA (distractor setting), it is 0.881 vs.\
+0.816 (dense) and 0.849 (RRF). End to end, with a 7B local LLM on 100 questions
+per benchmark, better retrieval raises HotpotQA answer F1 from 0.456 (BM25) to
+0.533, but on QASPER answer F1 stays near 0.31--0.33 for every retriever because
+the generator abstains on most answerable questions.
+\end{abstract}
+
+\maketitle
+
+%% =====================================================================
+\section{Introduction}
+%% =====================================================================
+Large language models answer questions about long technical documents poorly
+unless they are handed the right passages. In a research paper the answer may
+sit in a methods paragraph, an experiment-setup table, or a figure caption,
+and a single question often needs several of these. Retrieval therefore
+bounds what the generator can do. A missed passage cannot be recovered
+downstream, and irrelevant passages waste context and invite unsupported
+answers. Standard RAG pipelines~\cite{lewis2020rag} treat a paper as a flat bag
+of fixed-size chunks. That flattening discards signals a human reader uses
+constantly: which section a passage is in, where it sits in the paper, and
+which table or figure it points to.
+
+We ask whether this structure can be used cheaply, without a cross-encoder or
+fine-tuned retriever, to improve evidence retrieval on QASPER~\cite{dasigi2021qasper},
+and whether the gains carry over to a second benchmark, HotpotQA~\cite{yang2018hotpotqa}.
+Our contributions are:
+(1) an end-to-end pipeline implemented largely from scratch: parser, section-aware
+chunker, Okapi BM25 inverted index, evaluation harness, candidate fusion,
+reranker features, adaptive cutoff, and citation-validated generation;
+(2) a structure-aware learned fusion reranker with one-hop caption expansion;
+(3) an adaptive evidence cutoff whose threshold is tuned under a fixed evidence
+budget; and
+(4) a controlled evaluation against sparse and dense baselines on identical
+chunks, with paired bootstrap confidence intervals, a paper- vs.\ corpus-scope
+study, and index (exact vs.\ HNSW) and title-prefix ablations.\\
+\textbf{Key findings:} Learned fusion beats both baselines and RRF on held-out
+data for both benchmarks, purely by re-ordering the same candidate pool. The
+gains carry through to answers on HotpotQA but not on QASPER, where the LLM
+over-abstains regardless of retriever.
+
+%% =====================================================================
+\section{Design and Implementation}
+%% =====================================================================
+\subsection{System Architecture}
+Figure~\ref{fig:arch} shows the pipeline. Offline, each paper is parsed and
+chunked once, and both indexes are built over the \emph{same} chunk list, so
+every retriever (baselines included) ranks identical units. Online, a question
+goes through candidate generation, expansion, reranking, cutoff, and
+generation. Every stage keeps provenance: each chunk carries its paper ID,
+section name, and the IDs of the parsed units it overlaps, and cited sources are
+reassembled from these records by code, never by the LLM.
+
+\begin{figure}[t]
+\centering
+\resizebox{\columnwidth}{!}{%
+\begin{tikzpicture}[
+  font=\scriptsize,
+  box/.style={draw, rounded corners=2pt, align=center, minimum height=5.5mm, inner sep=2pt, fill=gray!8},
+  hl/.style={box, fill=blue!10},
+  arr/.style={-{Stealth[length=1.6mm]}},
+  node distance=2.2mm and 3mm]
+  \node[box] (parse) {Parse\\(paragraphs,\\captions)};
+  \node[box, right=of parse] (chunk) {Section-aware\\chunking\\200 tok / 25 ovl.};
+  \node[box, right=of chunk, yshift=3.5mm] (bm25) {BM25 inverted\\index (ours)};
+  \node[box, right=of chunk, yshift=-3.5mm] (dense) {MiniLM dense\\matrix / FAISS};
+  \node[hl, below=6mm of parse] (union) {Top-50 $\cup$ top-50\\RRF order};
+  \node[hl, right=of union] (exp) {One-hop\\caption\\expansion};
+  \node[hl, right=of exp] (rr) {Learned fusion\\reranker\\(68 features)};
+  \node[hl, right=of rr] (cut) {Adaptive\\cutoff $\tau$};
+  \node[box, below=4mm of rr, xshift=-8mm] (llm) {LLM: JSON answer +\\chunk-ID citations};
+  \node[box, right=of llm] (val) {Citation validator\\$\rightarrow$ answer + sources};
+  \draw[arr] (parse) -- (chunk);
+  \draw[arr] (chunk.east) -- (bm25.west);
+  \draw[arr] (chunk.east) -- (dense.west);
+  \draw[arr] (bm25.south) .. controls +(0,-5mm) and +(0,6mm) .. (union.north);
+  \draw[arr] (dense.south) .. controls +(0,-3mm) and +(0,6mm) .. (union.north);
+  \draw[arr] (union) -- (exp);
+  \draw[arr] (exp) -- (rr);
+  \draw[arr] (rr) -- (cut);
+  \draw[arr] (cut.south) |- (llm.east);
+  \draw[arr] (llm) -- (val);
+\end{tikzpicture}}
+\caption{End-to-end pipeline. Shaded blue stages are our proposed approach; the
+sparse and dense baselines use only the indexes, with a fixed top-$k$.}
+\label{fig:arch}
+\Description{Pipeline diagram from parsing and chunking to sparse and dense
+indexes, candidate union, caption expansion, learned reranking, adaptive cutoff,
+and cited LLM answer generation.}
+\end{figure}
+
+\minihead{Parsing}
+QASPER papers (local JSON or the Hugging Face hub) are parsed into
+\emph{units}, one per paragraph or figure/table caption, each tagged with paper
+ID, section name, and paragraph index. Captions are separate units so that
+table/figure evidence (``FLOAT SELECTED'' in QASPER) is retrievable at all.
+
+\minihead{Chunking}
+A sliding window of 200 tokens with a 25-token (12.5\%) overlap runs within each
+section and never crosses a section boundary. Captions are always their own
+chunk. Window edges are snapped to word starts, so no word is split; we measured
+that at most 10\% of overlaps are inflated past 25 tokens by snapping (mostly
+URLs and \LaTeX). Tokens come from the MiniLM tokenizer, so the chunk budget
+matches the embedder's input. On the QASPER dev split, 281 papers yield 11,492
+chunks.
+
+\minihead{Gold-evidence mapping}
+QASPER gives evidence as strings. We map each string to unit IDs by exact text
+match after stripping the ``FLOAT SELECTED:'' prefix and whitespace, unioned
+over annotators. A chunk is \emph{relevant} if it overlaps any gold unit. On
+dev, 1,985 of 2,085 evidence strings (95.2\%) match a unit. The 4.8\% that do
+not are a measured ceiling, not silently dropped.
+
+\subsection{Proposed Approach}
+\minihead{Stage 1: candidate generation}
+For question $q$, BM25 and dense retrieval each return their top 50 chunks
+within the search scope (the question's own paper, or the whole corpus). The
+union is ordered by reciprocal rank fusion~\cite{cormack2009rrf},
+$\mathrm{RRF}(c)=\sum_{r\in\{\text{bm25},\text{dense}\}} 1/(60+\mathrm{rank}_r(c))$.
+Every candidate also receives its \emph{raw} BM25 score and cosine similarity,
+even if it appeared in only one list. This plain union-plus-RRF system is our
+``RRF'' hybrid baseline.
+
+\minihead{Stage 2: caption expansion}
+Regex patterns recognize explicit references such as ``Table~1'',
+``Tables 1 and 2'', ``Fig.~3'', and ``Table A.1''. For each candidate, captions
+in the same paper with a matching label are added to the pool (one hop,
+deduplicated). Split caption segments share the label of their source unit.
+
+\minihead{Stage 3: learned fusion reranker}
+Each candidate $c$ gets a feature vector $\mathbf{x}(q,c)$ of 68 features:
+raw BM25 and cosine scores, reciprocal ranks in each list, the RRF score, an
+expansion flag, relative position within the paper and the section, caption
+status and table/figure type, whether the chunk references a table/figure,
+whether the question names a caption's label, token length, a one-hot section
+category (abstract, introduction, related, methods, experiments, results,
+discussion, conclusion, other; assigned by regex on the section title), and
+interactions between four question intents (data, method, result, comparison;
+regex on the question) and the section category. A logistic model
+$p(c\mid q)=\sigma(\mathbf{w}^\top \mathrm{std}(\mathbf{x})+b)$ is fit on
+training questions with binary labels from gold evidence, and each question's
+candidates share a total weight of~1 so that long candidate lists do not
+dominate the fit. Gold labels are used \emph{only} in training. At inference
+the model sees only question text, scores, and metadata. The model is stored as
+plain JSON (weights, normalization, and training IDs), and the CLI refuses to
+evaluate on papers or questions that overlap its training set.
+
+\minihead{Stage 4: adaptive cutoff}
+Fixed top-$k$ gives every question the same evidence budget. Instead we keep
+\[
+k(q)=\min\!\big(\max(|\{c: p(c\mid q)\ge\tau\}|,\,k_{\min}),\,k_{\max},\,|C_q|\big),
+\]
+with $k_{\min}{=}1$ (the LLM never gets an empty context) and $k_{\max}{=}20$.
+$\tau$ is chosen on development data only, as the value from a 12-point grid
+that maximizes evidence recall subject to a mean cutoff $\le 5$, so that the
+adaptive system uses no more evidence on average than the fixed $k{=}5$
+baselines.
+
+\begin{algorithm}[t]
+\caption{Structure-aware retrieval for question $q$}\label{alg:retrieve}
+\small
+\begin{algorithmic}[1]
+\State $L_s \gets \textsc{BM25}(q, \text{scope}, 50)$;\; $L_d \gets \textsc{Dense}(q, \text{scope}, 50)$
+\State $C \gets L_s \cup L_d$, ordered by RRF; attach raw scores and ranks to each $c\in C$
+\For{$c \in C$} \Comment{one-hop caption expansion}
+  \For{label $\ell \in \textsc{Refs}(c.\text{text})$}
+     \State $C \gets C \cup \textsc{Captions}(c.\text{paper}, \ell)$
+  \EndFor
+\EndFor
+\State $p_c \gets \sigma(\mathbf{w}^\top \mathrm{std}(\mathbf{x}(q,c)) + b)$ for all $c \in C$
+\State sort $C$ by $p_c$ descending; $k \gets \textsc{AdaptiveCutoff}(p, \tau, 1, 20)$
+\State \Return top-$k$ of $C$ \Comment{passed to the generator with chunk IDs}
+\end{algorithmic}
+\end{algorithm}
+
+\minihead{Stage 5: cited generation}
+The kept chunks, in rank order, are packed whole into the prompt under a
+conservative UTF-8 byte budget (context window minus output tokens minus 512
+tokens of template overhead). Chunks are never truncated, and the IDs of
+omitted chunks are recorded. The system prompt tells the model to answer only
+from the passages, treat passage text as evidence rather than instructions,
+and return JSON \{\texttt{answer}, \texttt{unanswerable}, \texttt{citations}\},
+with at least one citation for any non-abstention. A strict schema validator
+rejects invalid JSON, unknown or missing citation IDs, and truncated output.
+These are logged as \emph{protocol errors}, not counted as abstentions. Cited
+source records (paper, section, unit IDs, exact text) are rebuilt from the
+supplied chunks.
+
+\subsection{Implementation Details}
+Table~\ref{tab:ownership} separates our code from reused components. The
+codebase is about 1.9k lines of library code (\texttt{src/rag}), 1.6k lines of
+experiment scripts, and 1.0k lines of tests (75 tests, all
+passing). The Okapi BM25~\cite{robertson2009bm25} index (postings, document frequencies, document lengths;
+$k_1{=}1.5$, $b{=}0.75$, $\epsilon{=}0.25$ IDF floor) is ours. We audited it
+against \texttt{rank\_bm25}~\cite{rankbm25} on identical tokenization and found
+100\% top-1 agreement and 1.000 mean top-10 Jaccard overlap on 50 held-out
+queries, after the audit caught a bug (Section~\ref{sec:lessons}). The dense
+retriever in the fusion pipeline is an exact normalized dot product over a
+cached NumPy embedding matrix. FAISS~\cite{johnson2021faiss}
+\texttt{IndexFlatIP} and \texttt{IndexHNSWFlat}~\cite{malkov2020hnsw}
+($M{=}32$, efConstruction${=}200$, efSearch${=}64$) are used for the index study.
+
+\begin{table}[t]
+\caption{What we implemented vs.\ reused.}
+\label{tab:ownership}
+\small
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{p{0.47\columnwidth}p{0.47\columnwidth}}
+\toprule
+\textbf{Ours (from scratch)} & \textbf{Reused} \\
+\midrule
+QASPER/HotpotQA parsing \& evidence mapping; section-aware chunker &
+HF \texttt{datasets}; MiniLM tokenizer~\cite{wolf2020transformers} \\
+Okapi BM25 inverted index & \texttt{rank\_bm25} (audit reference only) \\
+Dense retriever, embedding cache, index persistence &
+\texttt{all-MiniLM-L6-v2}~\cite{wang2020minilm,reimers2019sbert}; FAISS \\
+RRF union, caption expansion, 68 features, adaptive cutoff &
+scikit-learn \texttt{LogisticRegression}~\cite{pedregosa2011sklearn} \\
+Metrics (Hit/Recall/P@$k$, MRR, nDCG), paired bootstrap, answer F1 & --- \\
+Prompting, context packing, citation validation, QA driver &
+Ollama~\cite{ollama}; Qwen2.5-Coder-7B~\cite{hui2024qwencoder} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+%% =====================================================================
+\section{Experimental Setup}
+%% =====================================================================
+\minihead{Benchmarks}
+\emph{QASPER}~\cite{dasigi2021qasper} (primary) contains questions written
+against NLP papers, with annotated evidence paragraphs. The dev split has 281
+papers and 1,005 questions. We evaluate retrieval on the 923 questions that have
+mappable evidence, excluding 60 unanswerable, 18 with no cited evidence, and 4
+whose evidence matches no parsed unit. The subset is deterministic, not
+sampled. For the final protocol the reranker is fit on 1,000 sampled
+\emph{train} questions (601 papers, 41,010 candidate pairs), $\tau$ is tuned on
+\emph{dev}, and results are reported on \emph{test}: 1,000 questions sampled
+with seed 0 from the eligible test questions, which search 15,523 chunks from
+389 papers. Train, dev, and test papers are disjoint.
+\emph{HotpotQA}~\cite{yang2018hotpotqa} (secondary) is used in the
+\emph{distractor} setting. Each question's 10 supplied Wikipedia paragraphs
+(2 gold, 8 distractors) form its search scope, and the gold units are its
+supporting-fact sentences. We sample 1,000 train questions for fitting and two
+disjoint sets of 1,000 validation questions for tuning and held-out
+evaluation (22 of 90,447 train and 1 of 7,405 validation questions are
+excluded for invalid supporting facts). The held-out set
+has 11,108 chunks, about 11 per question, since most paragraphs fit in one
+chunk. This is not a
+full-Wikipedia (fullwiki) setting. A separate reranker is trained per
+benchmark with the same feature code.
+
+\minihead{Baselines}
+Both required baselines run on the same chunks and scope as our system.
+\emph{Sparse}: our BM25 index. \emph{Dense}: \texttt{all-MiniLM-L6-v2}
+embeddings (384-d, L2-normalized) ranked by cosine, with no reranking, query
+rewriting, or prefixing. We also report a random-retrieval floor and the RRF
+hybrid (Stage 1 alone), which isolates what the learned reranker adds. All
+fixed-$k$ systems use $k{=}5$ for generation.
+
+\minihead{Metrics and matching}
+A retrieved chunk is relevant if it overlaps a gold unit (QASPER: an evidence
+paragraph or caption; HotpotQA: a supporting sentence). Our primary metric is
+\emph{evidence Recall@$k$}, the fraction of a question's gold units covered by
+the top-$k$ chunks. We also report Hit@$k$, Precision@$k$, MRR, and nDCG@$k$
+for $k\in\{1,3,5,10,20\}$. Fixed-$k$ metrics never reward stopping early, so the
+adaptive cutoff is additionally scored at each question's own cutoff
+(precision, recall, F1, mean $k$). Differences use a paired bootstrap that
+resamples \emph{papers} (2,000 resamples, seed 0)~\cite{efron1993bootstrap}.
+End-to-end answers are scored with SQuAD-style token F1 and exact match,
+maximized over annotators for QASPER and with the official yes/no rule for
+HotpotQA. We also report citation validity and the protocol-error rate.
+Answer metrics are reported separately from retrieval metrics.
+
+\minihead{Environment}
+Development runs used an Apple M2 MacBook with 16\,GB RAM, on CPU. Final runs
+use a Georgia Tech PACE node with one NVIDIA Quadro RTX 6000 GPU (24\,GB), 6 CPU
+cores, and 48\,GB RAM (8\,GB per core), driven by
+\path{scripts/pace_experiments.py}, which logs commit hashes, data hashes,
+and model digests and can resume completed jobs. 
+Software: Python 3.9--3.12 depending on the machine, with
+PyTorch, sentence-transformers, scikit-learn, and FAISS-CPU at the default
+(latest) versions resolved from our unpinned \texttt{requirements.txt}. Each
+run report records the exact versions used. The final PACE run used Python
+3.11.9, PyTorch 2.15.0 (CUDA 13.2), scikit-learn 1.9.1, and NumPy 2.4.6.
+Generation uses Ollama serving \texttt{qwen2.5-coder:7b} (7.6B parameters,
+4-bit Q4\_K\_M quantization) on the PACE GPU at
+temperature 0, seed 0, an 8,192-token context window, and 256 output tokens.
+We used this model because it was already installed locally and its 4-bit
+build runs comfortably on a single GPU. It was not selected for scientific QA,
+and a general-purpose or QA-tuned model may behave differently, particularly in
+how often it abstains.
+
+%% =====================================================================
+\section{Evaluation}
+%% =====================================================================
+\subsection{Retrieval Quality}
+\label{sec:retrieval}
+
+\begin{table}[t]
+\caption{QASPER \textbf{dev}, paper scope, 923 questions. Learned fusion vs.\ RRF:
+$\Delta$Recall@5 $=+0.031$ [+0.009, +0.052]; vs.\ dense: BM25 $-0.010$ [$-0.044$, +0.022].}
+\label{tab:dev}
+\small
+\setlength{\tabcolsep}{3.2pt}
+\begin{tabular}{lcccccc}
+\toprule
+System & MRR & Hit@1 & R@5 & P@5 & R@10 & nDCG@10 \\
+\midrule
+Random        & 0.206 & 0.072 & 0.220 & 0.078 & 0.413 & 0.181 \\
+BM25          & 0.421 & 0.250 & 0.487 & 0.180 & 0.666 & 0.391 \\
+Dense         & 0.420 & 0.243 & 0.497 & 0.187 & 0.695 & 0.405 \\
+RRF hybrid    & 0.491 & 0.317 & 0.558 & 0.207 & 0.721 & 0.452 \\
+
+Learned fusion& \textbf{0.512} & \textbf{0.349} & \textbf{0.589} & \textbf{0.226} & \textbf{0.755} & \textbf{0.488} \\
+
+\bottomrule
+\end{tabular}
+\end{table}
+
+\minihead{Development results}
+Table~\ref{tab:dev} reports the dev split, where the reranker was trained on
+disjoint train papers. BM25 and dense retrieval are statistically tied within a
+paper but fail differently. By evidence type, dense reaches Hit@20 of 0.886 on
+the 35 table/caption-evidence questions vs.\ 0.371 for BM25, while on the 759
+text-evidence questions they are close (0.953 vs.\ 0.934). Short captions give
+lexical overlap little to work with. Because the two make different errors,
+simply fusing them with RRF already helps, and the learned reranker improves
+on RRF on every metric.
+RRF and learned fusion re-rank the \emph{same} candidate pool, and at paper
+scope that pool (about 39 chunks per question, nearly the whole paper) already
+contains 99.8\% of gold evidence units on dev and test, and 100\% on HotpotQA.
+Paper-scope retrieval is therefore purely a \emph{ranking} problem. On dev,
+Recall@20 is identical (0.901), so the gains are concentrated at the top ranks.
+
+\begin{table}[t]
+\caption{\textbf{Held-out} retrieval (frozen reranker and $\tau$). QASPER test and
+HotpotQA eval are primary. For QASPER corpus scope, the reranker is trained and $\tau$
+tuned at corpus scope. Adaptive is scored at its own cutoff (mean $k$ in brackets).}
+\label{tab:heldout}
+\small
+\setlength{\tabcolsep}{3pt}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{lcccccc}
+\toprule
+ & \multicolumn{2}{c}{QASPER test} & \multicolumn{2}{c}{QASPER corpus} & \multicolumn{2}{c}{HotpotQA} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}\cmidrule(lr){6-7}
+System & R@5 & MRR & R@5 & MRR & R@5 & MRR \\
+\midrule
+BM25           & .474 & .428 & .149 & .140 & .787 & .853 \\
+Dense          & .514 & .466 & .104 & .107 & .816 & .880 \\
+RRF hybrid     & .534 & .499 & .157 & .155 & .849 & .886 \\
+Learned fusion & \textbf{.581} & \textbf{.557} & \textbf{.170} & \textbf{.171} & .881 & \textbf{.908} \\
+Adaptive [$\bar k$] & .416 [2.5] & -- & .159 [3.3] & -- & \textbf{.886} [5.0] & -- \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\minihead{Held-out results}
+Table~\ref{tab:heldout} gives the final numbers, from
+\path{results/experiments/pace/retrieval_summary.csv} and
+\path{paired_intervals.csv}. On QASPER test the ranking is the same as on
+dev, and the margins are larger. Learned fusion gains +0.107 Recall@5 over BM25
+[+0.081, +0.133], +0.067 over dense [+0.044, +0.091], and +0.047 over RRF
+[+0.026, +0.068] (paired 95\% CIs), and lifts Hit@1 from 0.329 (RRF) to 0.407.
+Unlike on dev, dense clearly beats BM25 on test. Learned fusion also lifts
+Recall@20 (0.871$\to$0.893), so on test it also promotes evidence from beyond
+rank 20 of the shared pool. A dev-to-test gain that grows rather than shrinks
+suggests the reranker is not overfit to its tuning data: it was fit on train
+papers, and only $\tau$ was chosen on dev.
+On HotpotQA the same ordering holds. Learned fusion gains +0.093 Recall@5 over
+BM25 [+0.077, +0.109], +0.065 over dense [+0.049, +0.080], and +0.031 over RRF
+[+0.018, +0.043], and lifts Hit@1 from 0.809 (RRF) to 0.843. With only
+$\sim$11 chunks per question, Hit@10 and Recall@20 saturate at 1.0 for nearly
+every system, so we compare at $k{=}5$ and on MRR. This benchmark has no captions, and
+its ``sections'' are article titles, which our section regexes will rarely
+match to a category. The +0.031 gain over RRF therefore likely comes from the
+raw-score, rank, position, and length features rather than from paper
+structure. The fitted weights confirm this. The largest (on standardized
+features) are the BM25 and dense reciprocal ranks (+0.98, +0.94), position
+within the article ($-0.58$), and chunk length ($-0.41$), and 43 of the 68
+features, including every caption and intent$\times$section feature, are
+constant in HotpotQA training data.
+
+\minihead{Corpus scope}
+The milestone identified the risk that paper-scope gains might not transfer
+when searching all 16,788 test chunks. For this setting we trained a separate
+reranker at corpus scope, on the same 1,000 train questions searched against
+all 39,385 train chunks, and tuned $\tau$ on corpus-scope dev with a finer grid.
+Every system drops sharply, and BM25 now beats dense (+0.044 Recall@5
+[+0.025, +0.065]), matching the dev index study (Table~\ref{tab:index}). The
+ordering of the fused systems still holds: learned fusion is +0.021 Recall@5
+over BM25 [+0.006, +0.036] and +0.013 over RRF [+0.003, +0.022], a 14\%
+relative gain over the best baseline, and the same ordering appears on
+corpus-scope dev. The absolute gains are small because candidate generation,
+not ranking, is now the bottleneck: even learned fusion's Recall@20 is only
+0.274, and the top-50 union (about 98 candidates per question) contains only
+38.1\% of gold evidence units, vs.\ 99.8\% at paper scope. Table evidence is
+almost never found at corpus scope (Recall@5 0.037 for every system, 27
+questions). The corpus runs were done on a Mac
+rather than on PACE; we verified all scores to be finite.
+
+\begin{table}[t]
+\caption{Index and title-prefix study, QASPER dev Recall@5 (923 q.). $\Delta$ vs.\
+plain exact flat within each scope, 95\% CI. Corpus scope searches 11,492 chunks.
+Per-query latencies are in Section~\ref{sec:perf}.}
+\label{tab:index}
+\small
+\setlength{\tabcolsep}{3pt}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{lcrcr}
+\toprule
+ & \multicolumn{2}{c}{Paper scope} & \multicolumn{2}{c}{Corpus scope} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}
+System & R@5 & $\Delta$ [CI] & R@5 & $\Delta$ [CI] \\
+\midrule
+BM25         & .487 & $-$.010 [$-$.044,.022] & .160 & +.038 [.016,.060] \\
+Flat         & .497 & --- & .122 & --- \\
+HNSW         & .497 & .000 & .122 & .000 \\
+BM25 +ctx    & .497 & $-$.000 [$-$.034,.031] & .180 & +.058 [.038,.080] \\
+Flat +ctx    & .531 & +.034 [.011,.058] & .107 & $-$.015 [$-$.032,.003] \\
+HNSW +ctx    & .531 & +.034 [.011,.058] & .103 & $-$.019 [$-$.036,$-$.001] \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\minihead{Scope and title prefixes}
+Table~\ref{tab:index} isolates two design choices. Prepending the paper title
+and section name (``+ctx'') helps dense retrieval within a paper (+0.034, CI
+excludes zero) but \emph{hurts} it across the corpus ($-$0.019 for HNSW). A
+likely cause is that with 11,492 chunks, shared title tokens make chunks of the
+same paper look alike and dilute the content signal. Within one paper
+($\sim$40 chunks) the title is constant and the section name is a useful hint.
+For BM25 the prefix helps across the corpus: contextual BM25 is the best
+corpus-scope system (+0.058 over plain dense), plausibly because title words
+are discriminative terms between papers. We also tried
+the prefix inside the fusion pipeline's dense index at corpus scope. It lowered
+held-out dense Recall@5 from 0.104 to 0.091 and learned fusion from 0.170 to
+0.166 (RRF moved from 0.157 to 0.160), so we reverted it. The final pipeline
+embeds plain chunk text, and a scope-dependent prefix (dense at paper scope
+only) is left as future work.
+
+\subsection{Adaptive Cutoff}
+\label{sec:cutoff}
+At the default $\tau{=}0.5$ on dev, the adaptive system keeps fewer chunks than
+the fixed-$k$ systems, so fixed-$k$ metrics penalize it. Its Hit@1 equals
+learned fusion (0.349, the same ranking), but Recall@10 drops to 0.581 because
+most questions stop well before 10 chunks. Comparing it at fixed $k$ is
+therefore misleading. We instead tune $\tau$ for a matched average budget
+(mean $k\le5$) and score it at its own cutoff.
+Table~\ref{tab:cutoff} shows the frozen policies. Both selected thresholds
+are far below 0.5 (0.15 for QASPER, 0.075 for HotpotQA). Positives are a small
+fraction of each candidate pool, so predicted probabilities are low overall,
+and the default $\tau{=}0.5$ keeps too little evidence.
+
+\begin{table}[t]
+\caption{Adaptive cutoff, tuned on dev (mean $k\le5$) and frozen. Metrics at each
+question's own cutoff; ``Fixed 5'' is learned fusion at $k{=}5$ on the same held-out set.}
+\label{tab:cutoff}
+\small
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{llccccc}
+\toprule
+Benchmark & Split & $\bar k$ & Hit & Recall & Prec. & F1 \\
+\midrule
+QASPER ($\tau{=}0.15$)  & dev      & 2.62 & .535 & .408 & .288 & .303 \\
+                        & test     & 2.49 & .568 & .416 & .346 & .339 \\
+                        & Fixed 5  & 5    & .751 & .581 & .249 & -- \\
+\midrule
+HotpotQA ($\tau{=}0.075$) & tune   & 4.96 & .997 & .886 & .386 & .526 \\
+                          & eval   & 4.98 & .993 & .886 & .389 & .528 \\
+                          & Fixed 5& 5    & .992 & .881 & .352 & -- \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\emph{On HotpotQA the policy works as intended.} It uses the full budget
+($\bar k{=}4.98$). At a matched budget it gives the same recall as fixed $k{=}5$
+(0.886 vs.\ 0.881) with +0.037 precision, and 99.3\% of questions keep a
+relevant chunk.
+\emph{On QASPER it under-spends the budget.} The selected $\tau{=}0.15$ keeps
+only 2.6 chunks on dev, while the next grid value, 0.10, keeps 5.26 (recall
+0.583), just over the budget. The usable budget was lost to the grid's
+resolution, not to a dev/test shift. At 2.5 chunks, the policy sits between
+fixed-$k$ learned fusion at $k{=}1$ (recall 0.263, precision 0.407) and
+$k{=}3$ (0.467, 0.304), roughly on the fixed-$k$ trade-off curve rather than
+above it, and only 56.8\% of questions keep a relevant chunk, vs.\ 75.1\% at
+$k{=}5$.
+The difference between the benchmarks is plausibly about evidence shape.
+HotpotQA questions have a small, regular amount of evidence (two supporting
+articles) in a $\sim$11-chunk pool, so a single threshold separates it well.
+QASPER evidence ranges from one sentence to several paragraphs and tables,
+across pools of $\sim$41 candidates per question, so mean $k$ is very sensitive
+to $\tau$.
+
+\subsection{End-to-End QA Accuracy and Provenance}
+\begin{table}[t]
+\caption{End-to-end QA on the same 100 held-out questions per benchmark,
+same LLM and settings. Abst.: abstentions (of 100). Every answered question
+had only valid citations (IDs of supplied chunks), and there were no protocol
+errors (invalid JSON, bad or missing citations, truncation) in any run.}
+\label{tab:qa}
+\small
+\setlength{\tabcolsep}{2.6pt}
+\begin{tabular}{lcccccc}
+\toprule
+ & \multicolumn{3}{c}{QASPER test} & \multicolumn{3}{c}{HotpotQA} \\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}
+Retriever & F1 & EM & Abst. & F1 & EM & Abst. \\
+\midrule
+BM25 ($k{=}5$)     & .323 & \textbf{.22} & 56 & .456 & .34 & 31 \\
+Dense ($k{=}5$)    & .312 & .19 & 65 & .445 & .32 & 39 \\
+RRF ($k{=}5$)      & .305 & .21 & 65 & .518 & .42 & 27 \\
+Learned ($k{=}5$)  & \textbf{.331} & \textbf{.22} & 62 & .533 & \textbf{.43} & \textbf{23} \\
+Adaptive           & .279 & .19 & 69 & \textbf{.541} & .42 & \textbf{23} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:qa} reports answer quality from
+\path{qa_latency_summary.csv}. QA questions are sampled with a fixed seed
+from \emph{all} questions, including unanswerable ones, so abstention is
+exercised. 
+Differences use the same paired, paper-clustered bootstrap as for
+retrieval. With 100 questions the intervals are wide, so we only claim
+differences whose CI excludes zero.
+
+\emph{On HotpotQA, retrieval gains reach the answers.} Answer F1 follows
+retrieval quality, and learned fusion beats BM25 (+0.077 F1 [+0.004, +0.159];
++0.09 EM) and dense (+0.088 [+0.032, +0.157]). It is not significantly better
+than RRF (+0.015 [$-$0.023, +0.053]), so at the answer level both fusion
+methods beat the single retrievers but are indistinguishable from each other.
+Better evidence mainly reduces abstentions (31 for BM25 vs.\ 23 for learned
+fusion). The adaptive cutoff, which keeps about five chunks here, matches
+learned fusion.
+
+\emph{On QASPER, they do not.} Learned fusion has the highest F1 (0.331), but
+no difference between retrievers is significant (vs.\ BM25: +0.008
+[$-$0.051, +0.067]); per question, learned fusion beats BM25 on 14 questions,
+loses on 11, and ties on 75. The bottleneck is the generator's abstention
+policy. Of the 100 questions, 14 are unanswerable in the gold data, and the
+model correctly abstains on 10--13 of them. But it also abstains on 46--56 of
+the 86 answerable ones, even though at $k{=}5$ learned fusion retrieves a gold
+chunk for 75\% of answerable test questions (Table~\ref{tab:cutoff}). Over-abstention caps F1 for every retriever. The adaptive
+cutoff makes it worse: with 2.4 chunks it abstains most often (69) and has the
+lowest F1 (0.279; vs.\ learned $k{=}5$: $-$0.052 [$-$0.106, +0.001]), so its
+evidence savings cost answer quality.
+
+\emph{Provenance.} Figure~\ref{fig:prov} shows two QASPER answers from learned
+fusion. Both carry valid citations, yet neither citation supports the answer:
+in the first the answer is right but the cited chunk is about the dataset, not
+embeddings; in the second the model reads a chunk about the \emph{proposed}
+system's contextual features as evidence about the baseline. Our validator
+checks that citations point at supplied chunks, not that they entail the
+answer. Some exact-match failures are label noise: for a HotpotQA question
+about John Lennon's birth year, the model answers ``1940'' (correct), but the
+gold answer is ``19408'', because the source text ``9 October 1940 -- 8 December
+1980'' lost its dash in the
+dataset's source text.
+
+
+\begin{figure}[t]
+\small
+
+\fbox{\parbox{0.95\columnwidth}{%
+\textbf{Q:} Are pretrained embeddings used? \hfill (paper 1706.00188)\\
+\textbf{A:} ``Yes'' \quad \textbf{Gold:} Yes / GloVe \quad \textbf{F1} 1.0\\
+\textbf{Cited} \texttt{1706.00188::chunk::7}, \emph{Dataset and Experimental
+Settings}: ``We experimented with a dataset of 16K annotated tweets \ldots''\\[3pt]
+\textbf{Q:} Does the baseline use any contextual information? \hfill (paper 1912.08084)\\
+\textbf{A:} ``Yes'' \quad \textbf{Gold:} No \quad \textbf{F1} 0.0\\
+\textbf{Cited} \texttt{1912.08084::chunk::34}, \emph{Discussion: Effect of
+Context Modeling}: ``\ldots\ the contextual features have a major impact on
+performance \ldots'' (and \texttt{chunk::30})}}
+\caption{Provenance examples (learned fusion, QASPER test). Citations are valid
+chunk IDs, but neither cited chunk supports the answer given.}
+\label{fig:prov}
+\Description{Two boxed question-answer examples with cited chunk IDs, section
+names, and quoted snippets.}
+\end{figure}
+
+\subsection{System Performance}\label{sec:perf}
+Retrieval itself is cheap. Per-query search (excluding query encoding) is
+0.02--0.07\,ms within a paper. Across the corpus it is 0.45\,ms for exact dense,
+0.15\,ms for HNSW, and 13--14\,ms for our pure-Python BM25, which scores every
+posting. HNSW matched exact recall in every run. It only pays off at corpus
+scale. Within a paper ($\sim$40 chunks), graph traversal is slightly
+\emph{slower} than brute force.
+End to end, generation dominates. In the QA runs (QASPER test, paper scope,
+RTX 6000), median retrieval time per query, including query encoding, is
+0.1\,ms for BM25, 7.5\,ms for dense, and 13.7\,ms for learned fusion (candidate
+generation, feature extraction, and scoring). Generation takes 1.1--1.3\,s per
+answer (p95 1.6--1.8\,s), 98--99\% of end-to-end time, split roughly evenly
+between prompt processing ($\sim$0.45\,s) and decoding ($\sim$0.45\,s for
+$\sim$37 output tokens). At $k{=}5$ prompts are about 1,030--1,230 tokens
+long. The adaptive cutoff on QASPER halves this to 663 tokens and cuts
+prompt processing to 0.22\,s, but, as shown above, at a cost in answer quality.
+The learned reranker's extra $\sim$14\,ms is negligible next to generation.
+
+\subsection{Analysis and Limitations}
+\minihead{Ablations}
+Removing caption expansion at inference changes no ranking in the top 20 on
+any split. On dev it added only 29 candidates across 923 questions, because most
+referenced captions are already in the top-50 union; at corpus scope it added
+4,284 but still changed nothing. We report its benefit as not established. The RRF$\to$learned gap measures the reranker alone, and the
+dense/BM25$\to$RRF gap measures the candidate union.
+We did not run a scores-and-ranks-only ablation, but the fitted weights give a
+partial answer. On QASPER the largest weights are the RRF score (+0.46), a
+negative weight on related-work sections ($-0.32$), chunk length (+0.31), and
+result-intent questions matched to captions (+0.30), so structure is used
+there. On HotpotQA, structural features are constant and the model reduces to
+score and rank fusion (Section~\ref{sec:retrieval}).
+\minihead{Error sources}
+Table evidence still lags. On QASPER test, learned fusion reaches Recall@5
+0.622 on the 814 text-evidence questions and 0.432 on the 159 mixed ones, but
+only 0.204 on the 27 table-only questions, below dense (0.333). It finds no
+gold chunk in its top 5 for 21 of the 27 table questions, vs.\ 195 of 814 text
+questions. A likely cause is the negative weight on figure captions ($-0.20$),
+which suits the many text questions but demotes captions when they are the
+evidence. By question type, yes/no questions are hardest (Recall@5 0.490 vs.\
+0.625 for extractive).
+\minihead{Limitations}
+(i) Section categories and
+question intents are regex heuristics, and table/figure \emph{content} (images,
+cells) is not parsed, only captions. (ii) The reranker is supervised and must be
+retrained per benchmark.  (iii) QA was run on
+only 100 questions per benchmark, so only large answer-level differences are
+detectable. 
+
+%% =====================================================================
+\section{Lessons Learned}
+\label{sec:lessons}
+%% =====================================================================
+\minihead{Design evolution and failed attempts}
+\emph{A silent BM25 bug.} Our first BM25 deduplicated query terms before
+scoring, so ``zebra zebra'' scored like ``zebra''. Rankings still looked
+plausible. A cross-implementation audit against
+\texttt{rank\_bm25} on identical tokens exposed it.
+\emph{Library conflicts.} On macOS the PyTorch and FAISS wheels load
+conflicting OpenMP runtimes, which can crash or silently corrupt computation. We moved
+encoding and FAISS search into separate processes.
+\emph{Reranker design.} At the milestone we planned an \emph{untrained}
+reranker (RRF plus hand-set structural weights) so that one model would work on
+both benchmarks. We ended up training a lightweight logistic model per
+benchmark instead, because with 68 features, including the
+intent$\times$section interactions, setting weights by hand was impractical,
+while a logistic model learns them cheaply from training labels. We kept
+portability by sharing feature code and refitting per dataset.
+\emph{Tuning the cutoff.} A fixed $\tau$ grid proved fragile. On QASPER the
+mean cutoff jumps past the budget between adjacent grid values
+(Section~\ref{sec:cutoff}), and a finer grid there did not transfer to corpus
+scope, where the jump falls between $\tau{=}0.01$ (7.8 chunks) and 0.025 (3.7).
+Searching $\tau$ directly for a target mean $k$ would avoid this.
+\emph{Fixing the weak dense retriever at corpus scope.} Because dense lagged
+BM25 at corpus scope, we tried three changes. (i) The title/section prefix in the
+fusion dense index hurt and was reverted (Section~\ref{sec:retrieval}).
+(ii) A larger general-purpose embedder, \texttt{all-mpnet-base-v2}, lowered dev
+dense MRR (0.117$\to$0.092) and was dropped. (iii) A QA-tuned embedder, \texttt{multi-qa-mpnet-base-dot-v1}
+(dot product, no normalization), raised corpus-scope dev dense Recall@5 from
+0.122 to 0.153, RRF from 0.159 to 0.193, and learned fusion from 0.182 to 0.202.
+This suggests that at corpus scope the embedder's training objective, not
+candidate-generation logic, was the weak link. It is a dev-only result, and the
+required dense baseline remains MiniLM. \\
+\minihead{Key takeaways}
+(1) \emph{Fusion beats choosing.} Sparse and dense retrieval fail on different
+questions, so a plain RRF union beat both, and a 68-feature linear model then
+added more (+0.047 Recall@5 on test) than RRF gained over the best single
+retriever (+0.020). Cheap supervision over the right features was worth more
+than fusion alone.
+(2) \emph{Know which stage is the bottleneck.} At paper scope it is ranking,
+which is where the learned model helped. At corpus scope it is candidate
+generation, and in end-to-end QA on QASPER it is the generator.
+(3) \emph{Retrieval gains only matter if the generator uses them.} The same
+size of retrieval gain improved answers on HotpotQA but not on QASPER, where
+the LLM abstained on over half of the answerable questions. Only end-to-end
+evaluation exposed this.
+
+\newpage % start references at the top of the next column
+\bibliographystyle{ACM-Reference-Format}
+\bibliography{ref}
+
+\appendix
+\section*{AI Usage Statement}
+\todo{Each team member should confirm and complete this statement; it must be
+accurate.}
+We used AI tools in this project as follows.
+\emph{Coding:} \todo{tools used by each member (e.g.\ Claude Code, Codex,
+Copilot) and for which components, e.g.\ fusion features, generation module,
+PACE experiment driver, tests}. Substantial AI-generated code is identified in
+the repository README.
+\emph{Writing:} Claude Code (Anthropic) was used to draft an initial version of
+this report's structure and text from our repository, results files, and
+milestone report. \todo{Describe how the team rewrote/edited it.}
+\emph{Verification:} All reported numbers were checked against the result files
+in the repository (\texttt{results/}). Code was reviewed by team members and
+covered by unit tests. The BM25 implementation was validated against an
+independent reference implementation. \todo{Add any further verification.}
+
+\end{document}
+\endinput
