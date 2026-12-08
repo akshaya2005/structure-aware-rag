@@ -26,7 +26,11 @@ Run from the repo root with the project's venv:
     .venv/bin/python scripts/corpus_tau_study.py
 Set HF_HOME first if the default (home-directory) HF cache location is a problem
 (e.g. a small home quota on a shared cluster): HF_HOME=... .venv/bin/python ...
-Everything lands under results/fusion/corpus_study_qa_dot/ and artifacts/fusion/corpus_qasper_qa_dot.json.
+Everything lands under results/fusion/corpus_study_qa_dot_fixed_features/ and
+artifacts/fusion/corpus_qasper_qa_dot_fixed_features.json. Uses the fixed reranker
+features (src/rag/fusion.py imputes candidate_k+1 rank for an unranked candidate,
+instead of 0, so expanded captions no longer read as an extreme standardized
+outlier on bm25_rr/dense_rr/rrf) plus the best embedder found so far.
 The first subprocess call embeds the full dev/train corpus (slow); embeddings are then
 content-addressed-cached, so every later call in the tau sweep reuses them and is fast.
 """
@@ -71,8 +75,8 @@ DEVICE = detect_device()
 THREADS = 8
 SEED = 0
 
-OUT = ROOT / "results/fusion/corpus_study_qa_dot"
-MODEL = ROOT / "artifacts/fusion/corpus_qasper_qa_dot.json"
+OUT = ROOT / "results/fusion/corpus_study_qa_dot_fixed_features"
+MODEL = ROOT / "artifacts/fusion/corpus_qasper_qa_dot_fixed_features.json"
 OUT.mkdir(parents=True, exist_ok=True)
 MODEL.parent.mkdir(parents=True, exist_ok=True)
 
