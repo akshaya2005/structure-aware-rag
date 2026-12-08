@@ -1,27 +1,15 @@
 # Structure-Aware RAG
 
 A retrieval-augmented QA pipeline, built and evaluated on [QASPER](https://allenai.org/data/qasper)
-(NLP paper QA, with a [HotpotQA](https://hotpotqa.github.io/) adapter for multi-hop
-sanity checks). The project studies how much *document structure* — sections, tables,
-figure captions, cross-references — can improve retrieval and answer quality over a
-plain dense/sparse baseline, and measures each stage's contribution on its own.
+(NLP paper QA) and [HotpotQA](https://hotpotqa.github.io/) (distractor setting). The
+project studies how much *document structure* — sections, paragraph order, table/figure
+captions, cross-references — can improve retrieval and answer quality over a plain
+dense/sparse baseline, without a cross-encoder or fine-tuned retriever.
 
-The pipeline:
-
-```
-raw QASPER JSON
-  -> parse (paragraphs + figure/table captions, addressable by paper/section/index)
-  -> chunk (section-aware sliding window, token-exact to the embedding model)
-  -> retrieve (BM25, dense FAISS, or a hybrid of both)
-  -> expand candidates (pull in chunks referenced by "Table 2" / "Fig. 3", etc.)
-  -> fuse & rerank (learned sparse+dense+structure fusion, vs. an RRF baseline)
-  -> adaptive cutoff (pick how many chunks to hand to the LLM, per question)
-  -> generate (evidence-only answer with citations, scored for F1)
-```
-
-Every stage is a standalone module with its own tests, and every CLI script writes
-metrics (hit/recall/precision/MRR/nDCG for retrieval, F1 for answers) to `results/`
-so stages can be compared in isolation or end to end.
+This README is a guide from **[`report/final_report.tex`](report/final_report.tex)**
+to this code: for every component and table/figure in the report, where the
+implementation lives, whether it's ours or reused, and which script + result file
+produced the numbers.
 
 ## Setup
 
@@ -34,64 +22,202 @@ python3 -m venv .venv
 Requires Python 3.9+. QASPER and the sentence-transformers models download on first
 use; set `HF_HOME=artifacts/huggingface` to keep them inside the repo (already
 `.gitignore`d). On macOS, run dense-encoding and FAISS search in separate processes
-if you hit an OpenMP conflict between the PyTorch and FAISS wheels — the scripts
-below already do this; don't paper over it with `KMP_DUPLICATE_LIB_OK`.
-
-## Project layout
+if you hit an OpenMP conflict between the PyTorch and FAISS wheels (see
+`scripts/prepare_index_experiment.py`); don't paper over it with `KMP_DUPLICATE_LIB_OK`.
 
 ```
-src/rag/
-  parsing.py      Step 1.1 — QASPER JSON -> flat ParsedUnits (paragraph | caption)
-  chunking.py     Step 1.2 — section-aware sliding-window chunking
-  bm25.py         Step 1.4 — BM25 inverted index (cross-checked against rank_bm25)
-  embedding.py    sentence-transformers wrapper (all-MiniLM-L6-v2 by default)
-  indexing.py     FAISS cosine indexes (flat / HNSW), contextual-prefix embedding text
-  benchmark.py    retrieval test bench: BM25 / dense / hybrid retrievers + metrics
-  fusion.py       structure-aware candidate expansion + learned sparse/dense fusion,
-                  adaptive evidence cutoff
-  generation.py   evidence-only answer generation (Ollama or vLLM), citation-checked
-  answer_evaluation.py   QASPER/HotpotQA-style answer F1
-  hotpot.py       HotpotQA distractor-context adapter (multi-hop sanity check)
-  serving.py      FastAPI embedding service
-
-scripts/          one CLI per experiment (see below); each writes to results/
-tests/            unit tests for every module above
-docs/indexing_evaluation.md   deep-dive on the embedding/indexing contribution
-results/          committed CSV/Markdown summaries (detailed JSON logs are gitignored)
-artifacts/        gitignored: embedding caches, HF downloads, per-run chunk/index dumps
+src/rag/               library code
+  parsing.py, chunking.py, bm25.py, embedding.py, indexing.py, benchmark.py,
+  fusion.py, generation.py, answer_evaluation.py, hotpot.py, serving.py
+scripts/                one CLI/driver per experiment
+tests/                   unit tests, one file per src/rag module
+docs/indexing_evaluation.md   deep-dive on the embedding/indexing stage
+report/final_report.tex       the write-up this README maps to
+results/                 committed CSV/Markdown/report-fact summaries
+                          (detailed per-question JSON logs are gitignored)
+artifacts/                gitignored: embedding caches, HF downloads, trained rerankers
 ```
 
-## Running experiments
+## Report → Code Map
+
+### Section 2.1 — System Architecture (Figure 1)
+
+- **Code:** `src/rag/benchmark.py::build_corpus` (parse+chunk once; every retriever
+  below ranks the same chunk list) feeding `src/rag/fusion.py::CandidateGenerator`
+  →`FusionReranker`→`AdaptiveFusionRetriever`→`src/rag/generation.py::generate_answer`.
+  The pipeline diagram itself is a `tikzpicture` in the `.tex`, not generated code.
+
+### Section 2.2 — Proposed Approach (Stages 1–5, Algorithm 1)
+
+| Stage | Relevant code | Role |
+|---|---|---|
+| 1. Candidate generation | `src/rag/fusion.py::CandidateGenerator.batch` | top-50 BM25 ∪ top-50 dense, RRF-ordered, raw scores kept for every candidate |
+| 1. (underlying retrievers) | `src/rag/benchmark.py::BM25Retriever`, `DenseRetriever`, `HybridRetriever` | the "RRF hybrid" baseline itself; `CandidateGenerator` wraps a `HybridRetriever` |
+| 2. Caption expansion | `src/rag/fusion.py::Structure.__init__` (caption/label index), `Structure.expand`, `references()`, `_REFERENCE` regex | one-hop pull-in of a referenced table/figure caption not already in the pool |
+| 3. Learned fusion reranker | `src/rag/fusion.py::Structure.features` (68-feature vector), `FusionReranker` (`fit`/`score`/`save`/`load`), `LearnedFusionRetriever` | standardized logistic regression over rank/score/structure features |
+| 4. Adaptive cutoff | `src/rag/fusion.py::adaptive_cutoff`, `AdaptiveFusionRetriever`, `evaluate_adaptive_cutoff` | the $k(q)$ formula and $\tau$-threshold retriever |
+| 5. Cited generation | `src/rag/generation.py::generate_answer`, `ChatClient`, `AnswerPayload`, `SYSTEM_PROMPT` | context packing under a byte budget, strict JSON/citation schema validation |
+| Algorithm 1 (pseudocode) | same as Stages 1–4, chained in `scripts/run_fusion.py::main` and `scripts/run_qa.py::main` | the two CLIs are the literal driver for the algorithm box |
+
+**Contributions:** all of the above, in `src/rag/fusion.py` and `src/rag/generation.py`,
+are ours. Reused: `sklearn.linear_model.LogisticRegression` (the classifier
+`FusionReranker` wraps), FAISS/`sentence-transformers` for the underlying dense index
+and model, and Ollama/Qwen2.5-Coder-7B as the LLM behind `ChatClient`. See Table 1
+(`tab:ownership`) in the report for the full breakdown — it matches `src/rag/`
+one-to-one.
+
+### Section 2.3 — Implementation Details (Table 1, ownership)
+
+Not a computed table — it's `src/rag/` itself. The BM25 audit claim ("100% top-1
+agreement, 1.000 mean top-10 Jaccard") is produced by:
+- **Code:** `scripts/check_bm25_against_reference.py` (milestone check) and
+  `scripts/audit_sparse_index.py` (the read-only numerical audit actually run),
+  cross-checking `src/rag/bm25.py::BM25Index` against `rank_bm25.BM25Okapi`.
+- **Evidence:** `results/indexing/sparse_audit.json`.
+
+### Section 3 — Experimental Setup
+
+- **Benchmarks:** `src/rag/parsing.py` (QASPER parse + gold-evidence string→unit
+  mapping) and `src/rag/hotpot.py::build_hotpot_corpus` (HotpotQA distractor adapter,
+  its own `unit_id`/gold-evidence scheme).
+- **Metrics/bootstrap:** `src/rag/benchmark.py::evaluate`/`breakdown` compute
+  Hit/Recall/Precision/MRR/nDCG; the paired-paper bootstrap CI used throughout
+  Section 4 is `paired_interval()`, defined inline in `scripts/pace_experiments.py`
+  (not in `src/rag` — it's experiment-script code, not library code).
+- **Environment logging:** `scripts/pace_experiments.py::command_identity`/`run_job`
+  record the git commit, input-file hashes, and model digest for every job, written
+  to `results/experiments/pace/settings.json` / `*.command.json` on the run machine.
+
+### Section 4.1 — Retrieval Quality
+
+- **Table "dev" (QASPER dev, paper scope, 923 q.):**
+  - BM25 / dense / RRF / learned-fusion rows ← `scripts/run_fusion.py` (default args,
+    `--scope paper`) → **`results/fusion/comparison.csv`** (and `comparison_n1000.csv`).
+  - Random row ← `scripts/run_baselines.py` → **`results/dev_baselines_paper_c200_o25.json`**
+    (`retrievers.random.summary`).
+- **Table "heldout" (QASPER test, HotpotQA):** ← `scripts/pace_experiments.py`
+  (cells 5–7: train once per benchmark, tune $\tau$ on dev/tune, evaluate on
+  test/eval) → **`results/experiments/pace/retrieval_summary.csv`** and
+  **`paired_intervals.csv`** for the CIs quoted in text.
+- **Table "heldout", QASPER-corpus column:** ← **`scripts/corpus_tau_study.py`**
+  (trains a separate corpus-scope reranker, tunes $\tau$ on corpus-scope dev, then
+  evaluates held-out) → **`results/fusion/corpus_study/heldout.csv`** (and the
+  matching `heldout.json`, present locally but gitignored per `results/**/*.json`).
+  The script was rerun under different embedding settings across the project's
+  iteration (see Lessons Learned below); each rerun landed in its own
+  `results/fusion/corpus_study*/` directory — `corpus_study/` and
+  `corpus_study_contextual/` (MiniLM, plain vs. title-prefixed), `corpus_study_mpnet/`
+  (rejected `all-mpnet-base-v2` attempt), `corpus_study_qa_dot/` and
+  `corpus_study_qa_dot_fixed_features/` (the adopted `multi-qa-mpnet-base-dot-v1` +
+  rank-imputation fix) — all produced by the same script, `scripts/corpus_tau_study.py`,
+  with its `EMBEDDING_MODEL`/`OUT`/`MODEL` constants edited between runs.
+- **Table "index" (FAISS flat/HNSW, title-prefix study):** ← `scripts/run_index_comparison.py`
+  → **`results/indexing/qasper.csv`+`qasper_summary.md`** (paper scope) and
+  **`qasper_corpus.csv`+`qasper_corpus_summary.md`** (corpus scope). Implementation:
+  `src/rag/indexing.py::FaissIndex`/`FaissRetriever`/`embedding_text` (the
+  contextual title+section prefix).
+
+### Section 4.2 — Adaptive Cutoff (Table "cutoff")
+
+- **Code:** `src/rag/fusion.py::adaptive_cutoff`/`AdaptiveFusionRetriever`
+  (same as Stage 4 above).
+- **Evidence:** ← `scripts/pace_experiments.py` cell 6 (12-point $\tau$ grid on
+  dev/tune, frozen policy selection) and cell 7 (held-out evaluation at the frozen
+  $\tau$) → **`results/experiments/pace/qasper_cutoff_sensitivity.csv`**,
+  **`hotpot_cutoff_sensitivity.csv`**, and **`adaptive_summary.csv`** (the held-out
+  row reported in the table). The finer corpus-scope $\tau$ grid mentioned in the
+  same section comes from `scripts/corpus_tau_study.py` →
+  `results/fusion/corpus_study_qa_dot_fixed_features/tau_sensitivity.csv`.
+
+### Section 4.3 — End-to-End QA Accuracy and Provenance (Table "qa", Figure "prov")
+
+- **Code:** `scripts/run_qa.py::main` — retrieval → `AdaptiveFusionRetriever`/
+  `LearnedFusionRetriever` → `src/rag/generation.py::generate_answer` →
+  `src/rag/answer_evaluation.py::answer_f1`/`evaluate_answers`.
+- **Evidence:** ← `scripts/pace_experiments.py` cells 9–10 (job-local Ollama server,
+  then `run_qa.py` once per retriever × benchmark, 100 questions each) →
+  **`results/experiments/pace/qa_latency_summary.csv`** (F1/EM/abstentions/latency
+  per system) and **`qa_paired_intervals.txt`** (the paired-bootstrap significance
+  claims in the text, computed by the companion `qa_intervals.py` in the same
+  directory). `results/experiments/pace/report_facts.md` cross-checks every number
+  quoted in the report against the run's raw JSON.
+- Figure "prov" (the two cited-but-wrong-evidence examples) is hand-excerpted from
+  one of those `run_qa.py` runs' per-question `predictions[...].sources`/`citations`
+  fields; the full per-question answers JSON is not committed (gitignored, like all
+  `results/**/*.json`).
+
+### Section 4.4 — System Performance (latency)
+
+- **Evidence:** retrieval-only timings ← `scripts/run_index_comparison.py`'s recorded
+  search ms/query (same files as the "index" table above); end-to-end timings
+  (retrieval vs. generation split) ← `mean_retrieval_seconds`/`mean_generation_seconds`
+  columns already in **`results/experiments/pace/qa_latency_summary.csv`**.
+
+### Section 4.5 — Analysis and Limitations (the expansion ablation)
+
+- **Finding:** removing caption expansion at inference changes no top-20 ranking on
+  any split — reported in the text as "benefit not established."
+- **Code:** `src/rag/fusion.py::CandidateGenerator(hybrid, expand=False)` is exactly
+  the ablation; `scripts/run_fusion.py` instantiates both
+  `learned_fusion` (`expand=True`) and `learned_no_expansion` (`expand=False`) and
+  evaluates both every run.
+- **Evidence:** compare the `learned_fusion`/`learned_no_expansion` rows in
+  `results/fusion/comparison.csv` (dev) and
+  `results/experiments/pace/retrieval_summary.csv` (held-out) — they're identical by
+  construction at every reported $k$.
+
+### Section 5 — Lessons Learned
+
+- **"A silent BM25 bug"** ← `scripts/check_bm25_against_reference.py` /
+  `scripts/audit_sparse_index.py` vs. `src/rag/bm25.py::tokenize` →
+  `results/indexing/sparse_audit.json`.
+- **"Library conflicts"** (macOS OpenMP) ← the subprocess-isolation pattern in
+  `scripts/prepare_index_experiment.py`, reused by `run_index_comparison.py`.
+- **"Reranker design"** (hand-set weights → trained logistic model) ← the actual
+  design is `src/rag/fusion.py::FusionReranker`; there is no surviving hand-weighted
+  version to point to, only the final trained one.
+- **"Tuning the cutoff"** (grid fragility) ← compare
+  `results/experiments/pace/qasper_cutoff_sensitivity.csv` (coarse PACE grid) against
+  `results/fusion/corpus_study_qa_dot_fixed_features/tau_sensitivity.csv` (finer
+  corpus-scope grid from `scripts/corpus_tau_study.py`).
+- **"Fixing the weak dense retriever at corpus scope"** ← the three attempts are all
+  `scripts/corpus_tau_study.py` reruns with different `EMBEDDING_MODEL`/prefix
+  settings: `results/fusion/corpus_study_contextual/` (title-prefix, reverted),
+  `corpus_study_mpnet/` (all-mpnet-base-v2, rejected), `corpus_study_qa_dot*/`
+  (multi-qa-mpnet-base-dot-v1, adopted for that script; the required baseline
+  everywhere else stays MiniLM).
+
+## Running the underlying scripts directly
 
 ```bash
 # Parse + chunk QASPER to disk (optional — other scripts chunk in memory)
 python3 scripts/run_parsing.py
 python3 scripts/run_chunking.py
 
-# Retrieval baselines: BM25 vs. dense vs. a random floor, same chunks/questions
+# Retrieval baselines incl. the random floor -> results/dev_baselines_paper_c200_o25.json
 python3 scripts/run_baselines.py --limit 200
 
 # Full retrieval benchmark (dense by default; --retriever bm25|dense|hybrid|random)
 python3 scripts/run_benchmark.py --scope corpus --device mps
 
-# Dense/sparse/HNSW index comparison, plain vs. contextual (title-prefixed) embeddings
+# Dense/sparse/HNSW index comparison, plain vs. contextual embeddings -> Table "index"
 HF_HOME=artifacts/huggingface python3 scripts/run_index_comparison.py \
     --limit 1000 --seed 0 --output results/indexing/qasper.json
 
-# Learned fusion vs. RRF baseline, trained on train/ evaluated on disjoint dev papers
+# Learned fusion vs. RRF baseline, paper scope -> Table "dev"
 python3 scripts/run_fusion.py
 
 # Retrieval -> evidence selection -> cited answer generation, scored for F1
 python3 scripts/run_qa.py
 
 # Full experiment suite (QASPER + HotpotQA, index comparison, corpus-scope
-# transfer, QA + latency), meant for a PACE GPU node but runnable anywhere the
-# venv is set up. Edit the SETTINGS cell at the top before running.
+# transfer, QA + latency) -> Tables "heldout"/"cutoff"/"qa". Meant for a PACE GPU
+# node but runnable anywhere the venv is set up. Edit the SETTINGS cell first.
 .venv/bin/python scripts/pace_experiments.py
 # or open it in Jupyter and run the "# %%" cells one at a time.
 
-# Finer adaptive-cutoff tau sweep + learned fusion at scope=corpus (where
-# candidate expansion/fusion actually has headroom over scope=paper)
+# Finer corpus-scope adaptive-cutoff tau sweep + embedding-model comparison ->
+# the QASPER-corpus column of Table "heldout" and the Lessons Learned dense-retriever fix
 .venv/bin/python scripts/corpus_tau_study.py
 
 # Serve embeddings over HTTP
@@ -102,21 +228,25 @@ curl -s localhost:8000/embed -H 'content-type: application/json' \
 
 Most scripts share `--limit`, `--seed`, `--scope paper|corpus`, `--device`, and
 `--source hf|json` flags; run any script with `--help` for its full options. See
-[`docs/indexing_evaluation.md`](docs/indexing_evaluation.md) for a detailed writeup
-of the embedding/indexing stage, metric definitions, and the embedding/index API.
+[`docs/indexing_evaluation.md`](docs/indexing_evaluation.md) for a deep-dive on the
+embedding/indexing stage, metric definitions, and the embedding/index API.
 
 ### `scripts/pace_experiments.py`
 
-The end-to-end experiment driver used for the project's PACE GPU run: it trains one
-fusion reranker per benchmark (QASPER, HotpotQA), freezes a budget-matched adaptive
-cutoff on dev/tune data only, evaluates held-out retrieval, optionally runs the FAISS
-index comparison and the QASPER corpus-scope study, then runs full QA (answer F1 +
-citations + latency) through a job-local Ollama server, and finally zips everything
-in `artifacts/pace_experiment_results.zip` for download. It's written as a `# %%`
-cell script (run it top to bottom in Jupyter, or as a plain script) and is idempotent:
+The end-to-end experiment driver used for the project's PACE GPU run (Section 3
+"Environment" and every "held-out"/"cutoff"/"qa" table in Section 4): it trains one
+fusion reranker per benchmark, freezes a budget-matched adaptive cutoff on dev/tune
+data only, evaluates held-out retrieval, optionally runs the FAISS index comparison
+and the QASPER corpus-scope study, then runs full QA (answer F1 + citations +
+latency) through a job-local Ollama server, and finally zips everything in
+`artifacts/pace_experiment_results.zip` for download. It's written as a `# %%` cell
+script (run top to bottom in Jupyter, or as a plain script) and is idempotent:
 `REUSE_COMPLETED=True` skips any stage whose output already matches the current git
 commit + input file hashes, so a killed/restarted notebook resumes instead of
-re-running finished work.
+re-running finished work. The actual results under `results/experiments/pace/` in
+this repo were produced by a teammate running this file on the PACE cluster and
+committing the output CSVs/logs back (`git log` shows them landing in a later commit
+than the script itself).
 
 **Switching the LLM provider/model:** the generation stage is controlled by the
 constants at the top of the file (`LLM_MODEL`, `CONTEXT_WINDOW`, `MAX_OUTPUT_TOKENS`)
@@ -137,18 +267,20 @@ Everything downstream (citation checking, answer F1, latency) is identical eithe
 A focused follow-up to `pace_experiments.py` that evaluates QASPER at `scope=corpus`
 (retrieval over the whole split's chunks, not just the question's own paper — where
 candidate expansion and learned fusion actually have room to beat a plain BM25/dense
-union) and sweeps a finer adaptive-cutoff tau grid around the 0.06–0.2 range than the
-PACE run used. It shells out to `scripts/run_fusion.py` (train once, then reuse the
-trained reranker and cached corpus embeddings across every tau in the sweep) and
-writes `tau_sensitivity.csv`, a frozen `cutoff_policy.json`, and a held-out test report
-under `results/fusion/corpus_study_qa_dot_fixed_features/`. This script is
-retrieval-only — it doesn't call `run_qa.py` or touch an LLM provider at all.
+union) and sweeps a finer adaptive-cutoff tau grid than the PACE run used. It shells
+out to `scripts/run_fusion.py` (train once, then reuse the trained reranker and
+cached corpus embeddings across every tau in the sweep). Every
+`results/fusion/corpus_study*/` directory in this repo (the QASPER-corpus numbers in
+Table "heldout", the embedding-model comparisons in Lessons Learned) came from
+running this one script repeatedly with different `EMBEDDING_MODEL`/`OUT`/`MODEL`
+constants — not from separate scripts. This script is retrieval-only — it doesn't
+call `run_qa.py` or touch an LLM provider at all.
 
-**Switching the embedding model:** dense retrieval here uses
+**Switching the embedding model:** the version in this repo defaults to
 `sentence-transformers/multi-qa-mpnet-base-dot-v1` (a dot-product model fine-tuned on
-215M question/answer pairs — chosen over the project default `all-MiniLM-L6-v2` and
-over `all-mpnet-base-v2` after a dev-MRR comparison; see the module docstring), set
-via the `EMBEDDING_MODEL` constant near the top of the file, with `NORMALIZE = False`
+215M question/answer pairs — chosen over `all-MiniLM-L6-v2` and `all-mpnet-base-v2`
+after a dev-MRR comparison; see the module docstring and Lessons Learned), set via
+the `EMBEDDING_MODEL` constant near the top of the file, with `NORMALIZE = False`
 alongside it because a dot-product model should not be L2-normalized before scoring.
 Both are threaded straight into `scripts/run_fusion.py`'s `COMMON` argument list as
 `--embedding-model EMBEDDING_MODEL` and `--no-normalize` (omit the latter flag for a
