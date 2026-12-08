@@ -1,0 +1,8 @@
+qasper learned - bm25     (clusters=92): answer_f1 +0.008 [-0.051, +0.067]   exact_match +0.000 [-0.050, +0.050] 
+qasper learned - dense    (clusters=92): answer_f1 +0.019 [-0.033, +0.075]   exact_match +0.030 [+0.000, +0.070] 
+qasper learned - rrf      (clusters=92): answer_f1 +0.026 [-0.030, +0.084]   exact_match +0.010 [-0.031, +0.052] 
+qasper adaptive - learned  (clusters=92): answer_f1 -0.052 [-0.106, +0.001]   exact_match -0.030 [-0.082, +0.020] 
+hotpot learned - bm25     (clusters=100): answer_f1 +0.077 [+0.004, +0.159]*  exact_match +0.090 [+0.020, +0.160]*
+hotpot learned - dense    (clusters=100): answer_f1 +0.088 [+0.032, +0.157]*  exact_match +0.110 [+0.050, +0.180]*
+hotpot learned - rrf      (clusters=100): answer_f1 +0.015 [-0.023, +0.053]   exact_match +0.010 [-0.020, +0.040] 
+hotpot adaptive - learned  (clusters=100): answer_f1 +0.008 [-0.022, +0.041]   exact_match -0.010 [-0.040, +0.020] 
