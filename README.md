@@ -68,12 +68,22 @@ one-to-one.
 
 ### Section 2.3 — Implementation Details (Table 1, ownership)
 
-Not a computed table — it's `src/rag/` itself. The BM25 audit claim ("100% top-1
-agreement, 1.000 mean top-10 Jaccard") is produced by:
-- **Code:** `scripts/check_bm25_against_reference.py` (milestone check) and
-  `scripts/audit_sparse_index.py` (the read-only numerical audit actually run),
-  cross-checking `src/rag/bm25.py::BM25Index` against `rank_bm25.BM25Okapi`.
-- **Evidence:** `results/indexing/sparse_audit.json`.
+Not a computed table — it's `src/rag/` itself. The BM25 reference check recorded
+100% top-1 agreement and 1.000 mean top-10 Jaccard on 50 QASPER dev questions:
+
+- **Code:** `scripts/check_bm25_against_reference.py`, comparing
+  `src/rag/bm25.py::BM25Index` with `rank_bm25.BM25Okapi` on identical tokenized text.
+- **Recorded verification:**
+  `.venv/bin/python scripts/check_bm25_against_reference.py --source hf --n 50`
+  checked the first 50 evaluable dev questions within their papers: top-1
+  agreement was 50/50 (100%), and mean top-10 Jaccard overlap was 1.000. This
+  summarizes the saved local check; this documentation update did not rerun it.
+  The check uses `RegexTokenizer` for chunking and identical word tokenization
+  for both scorers. Agreement on this sample does not guarantee agreement on
+  every query, especially when unmatched or zero-scored documents are returned.
+- **Earlier diagnostic:** `scripts/audit_sparse_index.py` →
+  `results/indexing/sparse_audit.json` records an earlier failing audit; it is
+  historical evidence of the issue, not evidence for the passing reference check.
 
 ### Section 3 — Experimental Setup
 
@@ -155,22 +165,23 @@ agreement, 1.000 mean top-10 Jaccard") is produced by:
 
 ### Section 4.5 — Analysis and Limitations (the expansion ablation)
 
-- **Finding:** removing caption expansion at inference changes no top-20 ranking on
-  any split — reported in the text as "benefit not established."
+- **Finding:** caption expansion has no observed benefit in the reported retrieval
+  metrics — reported in the text as "benefit not established."
 - **Code:** `src/rag/fusion.py::CandidateGenerator(hybrid, expand=False)` is exactly
   the ablation; `scripts/run_fusion.py` instantiates both
   `learned_fusion` (`expand=True`) and `learned_no_expansion` (`expand=False`) and
   evaluates both every run.
 - **Evidence:** compare the `learned_fusion`/`learned_no_expansion` rows in
   `results/fusion/comparison.csv` (dev) and
-  `results/experiments/pace/retrieval_summary.csv` (held-out) — they're identical by
-  construction at every reported $k$.
+  `results/experiments/pace/retrieval_summary.csv` (held-out) — the reported metric
+  values are identical at every reported $k$.
 
 ### Section 5 — Lessons Learned
 
-- **"A silent BM25 bug"** ← `scripts/check_bm25_against_reference.py` /
-  `scripts/audit_sparse_index.py` vs. `src/rag/bm25.py::tokenize` →
-  `results/indexing/sparse_audit.json`.
+- **"A silent BM25 bug"** ← `scripts/audit_sparse_index.py` →
+  `results/indexing/sparse_audit.json` (earlier diagnostic); the subsequent
+  `scripts/check_bm25_against_reference.py` check is summarized under Section 2.3
+  above.
 - **"Library conflicts"** (macOS OpenMP) ← the subprocess-isolation pattern in
   `scripts/prepare_index_experiment.py`, reused by `run_index_comparison.py`.
 - **"Reranker design"** (hand-set weights → trained logistic model) ← the actual
@@ -297,3 +308,25 @@ key under `artifacts/embeddings/`, so it re-encodes rather than reusing a stale 
 
 Each `src/rag/*.py` module has a matching `tests/test_*.py`; `bm25.py` is additionally
 cross-checked term-for-term against `rank_bm25` via `scripts/check_bm25_against_reference.py`.
+
+## AI Assistance
+
+We used Claude Code for experiment and evaluation code and OpenAI Codex for
+assistance with the core RAG implementation, debugging, and tests. Substantial
+Codex-assisted code includes `src/rag/embedding.py`, `src/rag/indexing.py`,
+`src/rag/fusion.py`, `src/rag/generation.py`, `src/rag/answer_evaluation.py`, and
+associated experiment scripts and tests. Reported numbers were checked against
+result files. Code was reviewed by team members and checked through unit tests,
+and BM25 was validated against an independent reference implementation.
+
+## External Sources and Attribution
+
+We reused [FAISS](https://github.com/facebookresearch/faiss) for vector indexing,
+[Sentence Transformers](https://www.sbert.net/) for pretrained embeddings, and
+[scikit-learn](https://scikit-learn.org/stable/modules/generated/sklearn.linear_model.LogisticRegression.html)
+for the logistic regression classifier. Answer generation uses
+[Ollama](https://github.com/ollama/ollama) serving
+[Qwen2.5-Coder-7B](https://huggingface.co/Qwen/Qwen2.5-Coder-7B-Instruct).
+[rank_bm25](https://github.com/dorianbrown/rank_bm25) was used as an independent
+validation reference for our BM25 implementation. Our project-specific
+implementations and their roles are identified in the Report → Code Map above.
